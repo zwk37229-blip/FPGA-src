@@ -1,23 +1,37 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 			Shenzhen Xiao-R Geek Technology Co.,Ltd
-// Engineer: 			Ray_yi
-// 
-// Create Date:    14:02:00 06/23/2016 
-// Design Name: 
-// Module Name:    XR_communication 
-// Project Name: 
-// Target Devices: 
-// Tool versions: 
-// Description: 
+//-------------------------------
+//school：SUAT
+//writer：jc
+//Date：2026-09-27 14:31
+//Module Name: XR_communication
+//Description: 串口指令解析器。负责把收到的字节组装成 FF-XX-XX-XX-FF 数据帧并
+//             翻译成各执行机构的控制量：手动电机（10 种动作）、8 路舵机角度、
+//             角度存/取 EEPROM（i2c_rw 请求）、工作模式切换、大灯开关。
+//             帧组装：cnt==152 时取样 rxdata，FF 复位字节索引，3 个数据字节
+//             依次装入 rx_buf[0..2]；译码每个时钟执行（不受 cnt 门控）。
+//             ctrl_led 为旧版指示灯输出（XR_led 已改用 motor_led），保留端口。
+//Revision：1.2.0
+//Revision change：v1.2.0----指令分发 if-else 链改为 case 结构并全常量命名；
+//                            8 路舵机 case 项合并为按通道号计算字节位；
+//                            帧组装分支合并、内部信号改名、注释全部重写
+//-------------------------------
 //
-// Dependencies: 
-//
-// Revision: 
-// Revision 0.01 - File Created
-// Additional Comments: 
-//
-//////////////////////////////////////////////////////////////////////////////////
+//==================== 端口说明 ====================
+// clk        通信时钟（clk_uart，153.6kHz）
+// rxdata     串口收到的字节（来自 WiFi/UART）
+// ctrl_led   灯状态（已废弃，XR_led 已改用 motor_led）
+// cnt        帧内计数，cnt==152 表示一帧收完
+// rst_n      复位，低电平有效
+// ctrl_mode  工作模式（送给 XR_motor_led_process 仲裁）
+// motor_ctrl 手动模式的电机码（前进/后退/左转/右转）
+// send_flag  发送模式（bit3:上传标志 0=问候串 1=数据包; bit0:uart0使能）
+// speed_a    左轮速度（0~2047，占空比=speed/2048）
+// speed_b    右轮速度（0~2047）
+// servo_temp 8 路舵机角度（每 8 位一路，共 8 路）
+// i2c_rw     EEPROM 读写请求（10=读, 01=写, 00=空闲）
+// HLED       大灯
+// servo_rd   从 EEPROM 读回的舵机角度
+//====================================================
 module XR_communication     //负责翻译接受到的字节
 (
 	 input				clk			// 通信时钟（clk_uart，153.6kHz）
@@ -36,139 +50,226 @@ module XR_communication     //负责翻译接受到的字节
 	,input		[63:0]	servo_rd	// 从 EEPROM 读回的舵机角度
 );
 
-/*********************************************************************
-  register
-**********************************************************************/ 
-reg	[1:0] 				i;
-reg [7:0] 	rxbuffer[2:0];
+//---- 帧协议常量 ----
+localparam	P_FRAME_TAIL	= 8'hFF;		// 包头/包尾
+localparam	P_FRAME_END_CNT	= 8'd152;		// 帧收完时的 cnt 值
+localparam	P_BUF_LAST_IDX	= 2'd2;			// 数据缓冲区末位索引
+
+//---- 帧头（rx_buf[0]）指令编码 ----
+localparam	P_CMD_MANUAL		= 8'h00;	// 手动控制小车
+localparam	P_CMD_SERVO			= 8'h01;	// 手动控制 8 路舵机
+localparam	P_CMD_SAVE_ANGLE	= 8'h32;	// 角度存入 EEPROM
+localparam	P_CMD_LOAD_ANGLE	= 8'h33;	// 从 EEPROM 读回角度
+localparam	P_CMD_MODE_SWITCH	= 8'h13;	// 工作模式切换
+localparam	P_CMD_HEADLIGHT		= 8'h05;	// 大灯开关
+
+//---- 手动动作（rx_buf[1]）编码 ----
+localparam	P_MOVE_FWD		= 8'h01;	// 前进
+localparam	P_MOVE_BACK		= 8'h02;	// 后退
+localparam	P_MOVE_TURN_L	= 8'h03;	// 左转
+localparam	P_MOVE_TURN_R	= 8'h04;	// 右转
+localparam	P_MOVE_STOP		= 8'h00;	// 停止
+localparam	P_MOVE_FWD_L	= 8'h05;	// 左前
+localparam	P_MOVE_BACK_L	= 8'h06;	// 左后
+localparam	P_MOVE_FWD_R	= 8'h07;	// 右前
+localparam	P_MOVE_BACK_R	= 8'h08;	// 右后
+
+//---- 电机指令码 ----
+localparam	P_MOTOR_FWD		= 4'b1010;	// 前进
+localparam	P_MOTOR_BACK	= 4'b0101;	// 后退
+localparam	P_MOTOR_TURN_L	= 4'b0110;	// 左转
+localparam	P_MOTOR_TURN_R	= 4'b1001;	// 右转
+localparam	P_MOTOR_STOP	= 4'b0000;	// 停止
+
+//---- 速度档位 ----
+localparam	P_SPEED_DEFAULT	= 11'd835;		// 复位后的默认速度
+localparam	P_SPEED_MAX		= 11'd1020;		// 直线/转弯满速档
+localparam	P_SPEED_RESET	= 11'd2040;		// 模式切换时的速度档
+localparam	P_SPEED_STOP	= 11'd0;		// 停车
+
+//---- 模式切换（rx_buf[1]）编码与对应的 ctrl_mode 值 ----
+localparam	P_CMDM_FOLLOW		= 8'h01;	// 跟随（手势）
+localparam	P_CMDM_LINE			= 8'h02;	// 红外巡线
+localparam	P_CMDM_IR_AVOID		= 8'h03;	// 红外避障
+localparam	P_CMDM_RADAR		= 8'h04;	// 超声波避障
+localparam	P_CMDM_WAVE			= 8'h07;	// 超声波摇头避障
+localparam	P_CMDM_RADAR_MODE	= 8'h08;	// 雷达模式
+
+localparam	P_MODE_MANUAL		= 4'b0000;	// 手动
+localparam	P_MODE_FOLLOW		= 4'b0001;	// 跟随
+localparam	P_MODE_LINE			= 4'b0010;	// 红外巡线
+localparam	P_MODE_IR_AVOID		= 4'b0011;	// 红外避障
+localparam	P_MODE_RADAR		= 4'b0100;	// 超声波避障
+localparam	P_MODE_WAVE			= 4'b0111;	// 超声波摇头避障
+localparam	P_MODE_RADAR_MODE	= 4'b1000;	// 雷达
+
+//---- 舵机通道（rx_buf[1]）编码与角度上限 ----
+localparam	P_SERVO_CH1	= 8'h01;
+localparam	P_SERVO_CH2	= 8'h02;
+localparam	P_SERVO_CH3	= 8'h03;
+localparam	P_SERVO_CH4	= 8'h04;
+localparam	P_SERVO_CH5	= 8'h05;
+localparam	P_SERVO_CH6	= 8'h06;
+localparam	P_SERVO_CH7	= 8'h07;	// 云台 1
+localparam	P_SERVO_CH8	= 8'h08;	// 云台 2
+localparam	P_SERVO_MAX	= 8'd180;	// 角度上限（>=180 拒写）
+
+//---- 大灯（rx_buf[1]）编码 ----
+localparam	P_LIGHT_ON	= 8'h00;	// 开灯
+localparam	P_LIGHT_OFF	= 8'h01;	// 关灯
+
+//---- 其余常量 ----
+localparam	P_LED_OFF		= 4'b0000;	// 灯全灭
+localparam	P_I2C_IDLE		= 2'b00;	// i2c 空闲
+localparam	P_I2C_WRITE		= 2'b01;	// i2c 写（存角度）
+localparam	P_I2C_READ		= 2'b10;	// i2c 读（取角度）
+localparam	P_SEND_IDLE		= 4'b0001;	// 发送问候串
+localparam	P_SEND_UPLOAD	= 4'b1001;	// 发送数据包
 
 /*********************************************************************
- 解析串口通信数据，FF-XX-XX-XX-FF,去掉包头、包尾，取出数据包
-**********************************************************************/ 
-always @( posedge clk or negedge rst_n)
+  register
+**********************************************************************/
+reg	[1:0] 				byte_idx;
+reg [7:0] 	rx_buf[2:0];
+
+/*********************************************************************
+ 帧组装：FF-XX-XX-XX-FF，去掉包头、包尾，取出 3 个数据字节
+**********************************************************************/
+always @(posedge clk or negedge rst_n)
 begin
 	if(!rst_n)
 	begin
-		rxbuffer[0]				<=				8'hFF;
-		rxbuffer[1]				<=				8'hFF;
-		rxbuffer[2]				<=				8'hFF;
-		i						<=				1'b0;	
+		rx_buf[0]	<=	P_FRAME_TAIL;
+		rx_buf[1]	<=	P_FRAME_TAIL;
+		rx_buf[2]	<=	P_FRAME_TAIL;
+		byte_idx	<=	2'd0;
 	end
-	else 
+	else if(cnt == P_FRAME_END_CNT)	// 仅在一帧收完时取样
 	begin
-		if (cnt == 8'd152)
+		if(rxdata == P_FRAME_TAIL)
+			byte_idx	<=	2'd0;	// 包头/包尾 FF：字节索引复位
+		else
 		begin
-			if(rxdata == 8'hFF)
-				i					<=				2'b00;			
-			else begin 
-				if(i==2'b10)begin   //00 01 10接受完3位
-					rxbuffer[i]			<=				rxdata;
-					i					<=				1'b0;	
-				end			
-				else begin
-					rxbuffer[i]			<=				rxdata;
-					i					<=				i+1'b1;
-				end
-			end
-		end//cnt
-	end//rst_n
-end//always
-
-/*********************************************************************
-指令处理
-**********************************************************************/ 
- always @( posedge clk or negedge rst_n)begin
-	if(!rst_n)begin
-		ctrl_led				<=				1'b0;
-		motor_ctrl				<=				4'b0000;
-		speed_a					<=				11'd835;//2041
-		speed_b					<=				11'd835;//2041
-		i2c_rw					<=				2'b10;			//10上电初始化读角度
-		ctrl_mode				<=				4'b0000;
-		send_flag				<=				4'b0001;
-	end
-	else begin
-	if(i2c_rw[1])
-	begin
-		servo_temp				<=				servo_rd;
-	end
-	
-	if(rxbuffer[0]==8'h00)//手动控制小车运动
-	begin
-		i2c_rw					<=				2'b00;
-		send_flag				<=				4'b0001;
-		//ctrl_mode				<=				4'b0000;
-		case(rxbuffer[1])
-			8'h01: begin		ctrl_led<=4'b1010;motor_ctrl<=4'b1010;speed_a<=11'd1020;speed_b<=11'd1020;end//前进,速度满速2150//2040,2040
-			8'h02: begin		ctrl_led<=4'b0101;motor_ctrl<=4'b0101;speed_a<=11'd1020;speed_b<=11'd1020;end//后退。。。。。。修改//2040,2040
-			8'h03: begin		ctrl_led<=4'b0110;motor_ctrl<=4'b0110;speed_a<=11'd1020;speed_b<=11'd1020;end//左转//2040,2040
-			8'h04: begin		ctrl_led<=4'b1001;motor_ctrl<=4'b1001;speed_a<=11'd1020;speed_b<=11'd1020;end//右转//2040,2040			
-			8'h00: begin		ctrl_led<=4'b0000;motor_ctrl<=4'b0000;speed_a<=11'd0;speed_b<=11'd0;end//停止	//0,0		
-			8'h05: begin		ctrl_led<=4'b1010;motor_ctrl<=4'b1010;speed_a<=11'd835;speed_b<=11'd1020;end//左前,速度满速2150//1670,2040
-			8'h06: begin		ctrl_led<=4'b0101;motor_ctrl<=4'b0101;speed_a<=11'd835;speed_b<=11'd1020;end//左后//1670,2040
-			8'h07: begin		ctrl_led<=4'b0110;motor_ctrl<=4'b1010;speed_a<=11'd1020;speed_b<=11'd835;end//右前//2040,1670
-			8'h08: begin		ctrl_led<=4'b1001;motor_ctrl<=4'b0101;speed_a<=11'd1020;speed_b<=11'd835;end//右后	//2040,1670		
-			default:begin		ctrl_led<=4'b0000;motor_ctrl<=4'b0000;speed_a<=11'd0;speed_b<=11'd0;end//停止	//0,0	
-		endcase
-	end
-	else if(rxbuffer[0]==8'h01)//手动控制八路舵机
-	begin
-		i2c_rw					<=				2'b00;
-		send_flag				<=				4'b0001;
-		if(rxbuffer[2]<8'd180)
-		begin
-			case(rxbuffer[1])
-			8'h01: begin		ctrl_led<=4'b0001;servo_temp[7:0]<=rxbuffer[2];end//舵机1
-			8'h02: begin		ctrl_led<=4'b0010;servo_temp[15:8]<=rxbuffer[2];end//舵机2
-			8'h03: begin		ctrl_led<=4'b0011;servo_temp[23:16]<=rxbuffer[2];end//舵机3
-			8'h04: begin		ctrl_led<=4'b0100;servo_temp[31:24]<=rxbuffer[2];end//舵机4
-			8'h05: begin		ctrl_led<=4'b0101;servo_temp[39:32]<=rxbuffer[2];end//舵机5
-			8'h06: begin		ctrl_led<=4'b0110;servo_temp[47:40]<=rxbuffer[2];end//舵机6
-			8'h07: begin		ctrl_led<=4'b0111;servo_temp[55:48]<=rxbuffer[2];end//云台1
-			8'h08: begin		ctrl_led<=4'b1000;servo_temp[63:56]<=rxbuffer[2];end//云台2
-			default:begin ctrl_led<=4'b0000;end
-			endcase
+			rx_buf[byte_idx]	<=	rxdata;
+			// 收满 3 字节后索引回绕，否则指向下一个字节位
+			byte_idx	<=	(byte_idx == P_BUF_LAST_IDX) ? 2'd0 : byte_idx + 2'd1;
 		end
 	end
-	else if(rxbuffer[0]==8'h32)//存储角度
+end
+
+/*********************************************************************
+ 指令译码：每个时钟按 rx_buf[0] 分发（不受 cnt 门控，原设计如此）
+**********************************************************************/
+always @(posedge clk or negedge rst_n)
+begin
+	if(!rst_n)
 	begin
-		i2c_rw					<=				2'b01;			//01写角度
-		send_flag				<=				4'b0001;
+		ctrl_led	<=	P_LED_OFF;
+		motor_ctrl	<=	P_MOTOR_STOP;
+		speed_a		<=	P_SPEED_DEFAULT;	// 复位后默认低速
+		speed_b		<=	P_SPEED_DEFAULT;
+		i2c_rw		<=	P_I2C_READ;		// 上电先读回 EEPROM 中的角度
+		ctrl_mode	<=	P_MODE_MANUAL;
+		send_flag	<=	P_SEND_IDLE;
 	end
-	else if(rxbuffer[0]==8'h33)//读取并归位角度
+	else
 	begin
-		i2c_rw					<=				2'b10;			//10读角度
-		send_flag				<=				4'b0001;
+		// 读请求期间每个时钟回读角度。此句在舵机写分支之前：
+		// 同一拍若又收到舵机写指令，被写的那个字节以写指令为准。
+		if(i2c_rw[1])
+			servo_temp	<=	servo_rd;
+
+		case(rx_buf[0])
+			//---- 手动控制小车运动 ----
+			P_CMD_MANUAL:
+			begin
+				i2c_rw		<=	P_I2C_IDLE;
+				send_flag	<=	P_SEND_IDLE;
+				case(rx_buf[1])
+					P_MOVE_FWD		: begin ctrl_led <= P_MOTOR_FWD;		motor_ctrl <= P_MOTOR_FWD;		speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_MAX;		end	// 前进
+					P_MOVE_BACK		: begin ctrl_led <= P_MOTOR_BACK;	motor_ctrl <= P_MOTOR_BACK;		speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_MAX;		end	// 后退
+					P_MOVE_TURN_L	: begin ctrl_led <= P_MOTOR_TURN_L;	motor_ctrl <= P_MOTOR_TURN_L;	speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_MAX;		end	// 左转
+					P_MOVE_TURN_R	: begin ctrl_led <= P_MOTOR_TURN_R;	motor_ctrl <= P_MOTOR_TURN_R;	speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_MAX;		end	// 右转
+					P_MOVE_STOP		: begin ctrl_led <= P_MOTOR_STOP;	motor_ctrl <= P_MOTOR_STOP;		speed_a <= P_SPEED_STOP;	speed_b <= P_SPEED_STOP;	end	// 停止
+					P_MOVE_FWD_L	: begin ctrl_led <= P_MOTOR_FWD;		motor_ctrl <= P_MOTOR_FWD;		speed_a <= P_SPEED_DEFAULT;	speed_b <= P_SPEED_MAX;		end	// 左前
+					P_MOVE_BACK_L	: begin ctrl_led <= P_MOTOR_BACK;	motor_ctrl <= P_MOTOR_BACK;		speed_a <= P_SPEED_DEFAULT;	speed_b <= P_SPEED_MAX;		end	// 左后
+					P_MOVE_FWD_R	: begin ctrl_led <= P_MOTOR_TURN_L;	motor_ctrl <= P_MOTOR_FWD;		speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_DEFAULT;	end	// 右前（原设计 LED 码与电机码不一致，保留）
+					P_MOVE_BACK_R	: begin ctrl_led <= P_MOTOR_TURN_R;	motor_ctrl <= P_MOTOR_BACK;		speed_a <= P_SPEED_MAX;		speed_b <= P_SPEED_DEFAULT;	end	// 右后（同上）
+					default			: begin ctrl_led <= P_MOTOR_STOP;	motor_ctrl <= P_MOTOR_STOP;		speed_a <= P_SPEED_STOP;	speed_b <= P_SPEED_STOP;	end	// 其余：停止
+				endcase
+			end
+
+			//---- 手动控制 8 路舵机 ----
+			P_CMD_SERVO:
+			begin
+				i2c_rw		<=	P_I2C_IDLE;
+				send_flag	<=	P_SEND_IDLE;
+				if(rx_buf[2] < P_SERVO_MAX)	// 角度上限校验，超限不写入
+				begin
+					case(rx_buf[1])
+						P_SERVO_CH1,
+						P_SERVO_CH2,
+						P_SERVO_CH3,
+						P_SERVO_CH4,
+						P_SERVO_CH5,
+						P_SERVO_CH6,
+						P_SERVO_CH7,
+						P_SERVO_CH8:
+						begin
+							ctrl_led						<=	rx_buf[1][3:0];	// 低 4 位即通道号
+							servo_temp[rx_buf[1]*8-1 -: 8]	<=	rx_buf[2];			// 写入对应字节
+						end
+						default	: ctrl_led <= P_LED_OFF;	// 通道号越界只清灯
+					endcase
+				end
+			end
+
+			//---- 存储角度到 EEPROM ----
+			P_CMD_SAVE_ANGLE:
+			begin
+				i2c_rw		<=	P_I2C_WRITE;	// 发起一次写
+				send_flag	<=	P_SEND_IDLE;
+			end
+
+			//---- 从 EEPROM 读回并归位角度 ----
+			P_CMD_LOAD_ANGLE:
+			begin
+				i2c_rw		<=	P_I2C_READ;		// 发起一次读
+				send_flag	<=	P_SEND_IDLE;
+			end
+
+			//---- 模式切换开关 ----
+			P_CMD_MODE_SWITCH:
+			begin
+				i2c_rw		<=	P_I2C_IDLE;
+				speed_a		<=	P_SPEED_RESET;
+				speed_b		<=	P_SPEED_RESET;
+				case(rx_buf[1])
+					P_CMDM_FOLLOW		: begin ctrl_mode <= P_MODE_FOLLOW;		send_flag <= P_SEND_IDLE;	end	// 跟随模式，手势控制
+					P_CMDM_LINE			: begin ctrl_mode <= P_MODE_LINE;		send_flag <= P_SEND_IDLE;	end	// 红外巡线模式
+					P_CMDM_IR_AVOID		: begin ctrl_mode <= P_MODE_IR_AVOID;	send_flag <= P_SEND_IDLE;	end	// 红外避障模式
+					P_CMDM_RADAR		: begin ctrl_mode <= P_MODE_RADAR;		send_flag <= P_SEND_UPLOAD;	end	// 超声波避障模式
+					P_CMDM_WAVE			: begin ctrl_mode <= P_MODE_WAVE;		send_flag <= P_SEND_UPLOAD;	end	// 超声波摇头避障
+					P_CMDM_RADAR_MODE	: begin ctrl_mode <= P_MODE_RADAR_MODE;	send_flag <= P_SEND_UPLOAD;	end	// 雷达模式
+					default				: begin ctrl_mode <= P_MODE_MANUAL;	motor_ctrl <= P_MOTOR_STOP;	speed_a <= P_SPEED_STOP;	speed_b <= P_SPEED_STOP;	end	// 其余：回手动并停车
+				endcase
+			end
+
+			//---- 大灯开关 ----
+			P_CMD_HEADLIGHT:
+			begin
+				i2c_rw		<=	P_I2C_IDLE;
+				send_flag	<=	P_SEND_IDLE;
+				case(rx_buf[1])
+					P_LIGHT_ON	: HLED <= 1'b1;		// 开灯
+					P_LIGHT_OFF	: HLED <= 1'b0;		// 关灯
+				endcase
+			end
+
+			//---- 未知帧头：全部保持 ----
+			default: ;
+		endcase
 	end
-	else if(rxbuffer[0]==8'h13)//模式切换开关
-	begin
-		i2c_rw					<=				2'b00;
-		speed_a					<=				11'd2040;
-		speed_b					<=				11'd2040;
-		case(rxbuffer[1])
-//	0000 手动模式；		0001跟随模式；		0010红外巡线模式；
-//	0011红外壁障模式；	0100雷达模式；		0101机械臂演示；
-//	0110摇头演示；		0111超声波摇头壁障；
-			8'h01: begin		ctrl_mode	<=		4'b0001;send_flag	<=	4'b0001;			end//跟随模式，手势控制
-			8'h02: begin		ctrl_mode	<=		4'b0010;send_flag	<=	4'b0001;			end//红外巡线模式
-			8'h03: begin		ctrl_mode	<=		4'b0011;send_flag	<=	4'b0001;			end//红外壁障模式
-			8'h04: begin		ctrl_mode	<=		4'b0100;send_flag	<=	4'b1001;			end//超声波避障模式
-			8'h07: begin		ctrl_mode	<=		4'b0111;send_flag	<=	4'b1001;			end//超声波摇头壁障
-			8'h08: begin		ctrl_mode	<=		4'b1000;send_flag	<=	4'b1001;			end//雷达模式
-			default:begin 		ctrl_mode 	<= 		4'b0000;motor_ctrl<=4'b0000;speed_a<=11'd0;speed_b<=11'd0;	end//手动模式
-		 endcase
-	end	
-	else if(rxbuffer[0]==8'h05)//大灯开关
-	begin
-		i2c_rw					<=				2'b00;
-		send_flag				<=				4'b0001;
-		case(rxbuffer[1])
-//	00 开灯；		01关灯
-			8'h00: begin		HLED						<=				1'b1;			end
-			8'h01: begin		HLED						<=				1'b0;			end
-		 endcase
-	end
- end//rst
-end//always
+end
 
 endmodule

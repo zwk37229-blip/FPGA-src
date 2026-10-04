@@ -1,215 +1,87 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 			Shenzhen Xiao-R Geek Technology Co.,Ltd
-// Engineer: 			Ray_yi
-// 
-// Create Date:    18:00:40 06/23/2016 
-// Design Name: 
-// Module Name:    XR_servo 
-// Project Name: 
-// Target Devices: 
-// Tool versions: 
-// Description: 
+//-------------------------------
+//school：SUAT
+//writer：zwk
+//Date：2026-09-23 12:35
+//Module Name: XR_servo
+//Description: 8 路舵机 PWM 输出驱动。0~180 度对应高电平 0.5~2.5ms，周期 20ms；
+//             角度来源由 i2c_rw[1] 选择(EEPROM 读回值或串口值)。
+//Revision：1.2.0
+//Revision change ：v1.2.0----8 路独立 always 块合并为 generate 循环，
+//                            常量参数化、内部信号改名、注释全部重写
+//-------------------------------
 //
-// Dependencies: 
+//==================== 端口说明 ====================
+// clk_sys      : 系统时钟 50MHz(周期 20ns)
+// rst_n        : 异步复位，低电平有效
+// servo_temp   : 8 路目标角度，每 8 位一路(来自串口)
+// servo        : 8 路 PWM 输出
+// i2c_rw       : 角度来源选择，bit[1]=1 时取 servo_rd，否则取 servo_temp
+// servo_rd     : 从 EEPROM 读回的 8 路角度
+// servo7_angle : 第 7 路角度折算为 0~179 度(供数码管与超声波模块)
 //
-// Revision: 
-// Revision 0.01 - File Created
-// Additional Comments: 
+//==================== 工作原理 ====================
+// pwm_cnt 按 0~999_999 循环计数，一个周期 1_000_000 x 20ns = 20ms。
+// 每路 PWM 在计数到 (999_991 + 通道号) 时置高(8 路各错开一拍启动)，
+// 在计数到 (24_999 + 555 x 角度) 时置低，因此第 ch 路高电平宽度为
+//   (25_008 + 555 x 角度 - ch) 个时钟：角度 0 时约 0.5ms，180 时约 2.5ms。
+// 角度字节 181~255 仍按公式输出(超出舵机量程)。
 //
-//////////////////////////////////////////////////////////////////////////////////
 module XR_servo
 (
-	 input					clk_sys			// 系统时钟 50MHz
-	,input					rst_n			// 复位，低电平有效
-	,input		[63:0]		servo_temp		// 8 路目标角度（每 8 位一路，来自串口）
-	,output	reg	[7:0]		servo			// 8 路 PWM 输出
-	,input		[1:0]		i2c_rw			// 选择数据源（10=读 EEPROM，其余=用串口值）
-	,input		[63:0]		servo_rd		// 从 EEPROM 读回的角度
-	,output  	[7:0]       servo7_angle	// 第 7 路折算成 0~179 度（给数码管和超声波用）
+	 input						clk_sys
+	,input						rst_n
+	,input		[63:0]			servo_temp
+	,output	reg	[7:0]			servo
+	,input		[1:0]			i2c_rw
+	,input		[63:0]			servo_rd
+	,output		[7:0]			servo7_angle
 );
 
-/*********************************************************************
-register
-**********************************************************************/ 
-reg 	[19:0] 	ser_cnt;
-wire	[63:0]	servo_out;
+//==================== 参数定义 ====================
+localparam	P_PERIOD_CLKS		=	20'd999_999;		//周期计数上限(20ms)
+localparam	P_PULSE_BASE		=	20'd24_999;			//0 度脉宽基数
+localparam	P_PULSE_SLOPE		=	12'd555;			//每度增加 555 个时钟
+localparam	P_SET_START			=	20'd999_991;		//置位起点(第 0 路)
+localparam	P_CHANNELS			=	4'd8;				//舵机路数
 
-assign servo_out = i2c_rw[1] ? servo_rd : servo_temp;        //SDA数据输出选择
+//==================== 内部信号 ====================
+reg		[19:0]		pwm_cnt;			//20ms 周期计数器
+wire	[63:0]		angle_sel;			//数据源选择后的 8 路角度
 
-/*********************************************************************
-舵机0-200度为0.5ms-2.5ms，生成周期20ms(20'd999_999)，
-2.5%-12.5%占空比对应0.5-2.5ms,对应计数是24_999+555*servo_out
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
+assign	angle_sel	=	(i2c_rw[1] == 1'b1) ? servo_rd : servo_temp;
+
+//==================== 20ms 周期计数 ====================
+always @(posedge clk_sys or negedge rst_n)
 begin
-    //1_000_000 / 50MHz == 20ms
-    if(!rst_n)
-		ser_cnt				<=				20'd0;		
-	else if(ser_cnt == 20'd999_999)
-		ser_cnt				<=				20'd0;
+	if(!rst_n)
+		pwm_cnt		<=		20'd0;
+	else if(pwm_cnt == P_PERIOD_CLKS)
+		pwm_cnt		<=		20'd0;
 	else
-		ser_cnt				<=				ser_cnt+20'd1;	
+		pwm_cnt		<=		pwm_cnt + 20'd1;
 end
 
-/*********************************************************************
-产生ser1的pwm  servo[0] servo_out[7:0] 
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[0] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[7:0]*555+20'd24_999)
+//==================== 8 路 PWM 输出 ====================
+// 每路独立比较: 计到置位点拉高, 计到清零点拉低, 其余拍保持
+genvar		gv_ch;
+generate
+	for (gv_ch = 0; gv_ch < P_CHANNELS; gv_ch = gv_ch + 1)
+	begin : g_pwm_ch
+		always @(posedge clk_sys or negedge rst_n)
 		begin
-			servo[0] <= 1'b0;
-		end	
-		else if(ser_cnt == 20'd999_991)
-		begin
-			servo[0] <= 1'b1;
+			if(!rst_n)
+				servo[gv_ch]	<=		1'b0;
+			else if(pwm_cnt == (P_SET_START + gv_ch))
+				servo[gv_ch]	<=		1'b1;
+			else if(pwm_cnt == (angle_sel[gv_ch*8 +: 8] * P_PULSE_SLOPE + P_PULSE_BASE))
+				servo[gv_ch]	<=		1'b0;
 		end
-	end//rst_n
-end//always
+	end
+endgenerate
 
-/*********************************************************************
-产生ser2的pwm  servo[1] servo_out[15:8] 
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[1] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[15:8]*555+20'd24_999)
-		begin
-			servo[1] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_992)
-		begin
-			servo[1] <= 1'b1;
-		end
-	end//rst_n
-end//always
-
-/*********************************************************************
-产生ser3的pwm  servo[2] servo_out[23:16]  
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[2] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[23:16]*555+20'd24_999)
-		begin
-			servo[2] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_993)
-		begin
-			servo[2] <= 1'b1;
-		end
-	end//rst_n
-end//always
-
-/*********************************************************************
-产生ser4的pwm  servo[3] servo_out[31:24]
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[3] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[31:24]*555+20'd24_999)
-		begin
-			servo[3] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_994)
-		begin
-			servo[3] <= 1'b1;
-		end
-	end//rst_n
-end//always
-
-/*********************************************************************
-产生ser5的pwm  servo[4] servo_out[39:32]
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[4] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[39:32]*555+20'd24_999)
-		begin
-			servo[4] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_995)
-		begin
-			servo[4] <= 1'b1;
-		end
-	end//rst_n
-end//always
-
-/*********************************************************************
-产生ser6的pwm  servo[5] servo_out[47:40]  
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[5] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[47:40]*555+20'd24_999)
-		begin
-			servo[5] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_996)
-		begin
-			servo[5] <= 1'b1;
-		end
-	end//rst_n
-end//always
-
-/*********************************************************************
-产生ser7的pwm  servo[6] servo_out[55:48] 
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[6] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[55:48]*555+20'd24_999)
-		begin
-			servo[6] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_997)
-		begin
-			servo[6] <= 1'b1;
-		end
-	end//rst_n
-end//always
-assign servo7_angle = (servo_out[55:48] * 180) >> 8;
-/*********************************************************************
-产生ser8的pwm  servo[7] servo_out[63:56]
-**********************************************************************/ 
-always @(posedge clk_sys or negedge rst_n)   
-begin
-	if(!rst_n)begin
-		servo[7] <=	8'b0;
-	end
-	else begin
-		if(ser_cnt == servo_out[63:56]*555+20'd24_999)
-		begin
-			servo[7] <= 1'b0;
-		end
-		else if(ser_cnt == 20'd999_998)
-		begin
-			servo[7] <= 1'b1;
-		end
-	end//rst_n
-end//always
+//==================== 第 7 路角度折算 ====================
+// 角度字节 x 折算为 0~179 度: x*180/256 == x*45/64，右移实现
+assign	servo7_angle	=	(angle_sel[55:48] * 45) >> 6;
 
 endmodule

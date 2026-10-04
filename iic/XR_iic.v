@@ -1,23 +1,16 @@
 `timescale 1ns / 1ps
-//////////////////////////////////////////////////////////////////////////////////
-// Company: 			Shenzhen Xiao-R Geek Technology Co.,Ltd
-// Engineer: 			Ray_yi
-// 
-// Create Date:    13:57:31 06/23/2016 
-// Design Name: 
-// Module Name:    XR_iic 
-// Project Name: 
-// Target Devices: 
-// Tool versions: 
-// Description: 		iic通信，包括iic读写、读写控制
-//
-// Dependencies: 
-//
-// Revision: 
-// Revision 0.01 - File Created
-// Additional Comments: 
-//
-//////////////////////////////////////////////////////////////////////////////////
+//-------------------------------
+//school：SUAT
+//writer：zwk
+//Date：2026-09-24 02:34
+//Module Name: XR_iic
+//Description: I2C 协议顶层封装，把 XR_iic_ctrl（业务时序）与 XR_iic_com（物理时序）接起来
+//Revision：1.1.2
+//Revision change ： v1.1.1----缩减多余空行（32 行 -> 3 行）；
+//                   补注释说明 Start_Sig/Addr_Sig/WrData/RdData/Done_Sig 的用途
+//                   v1.1.2----握手总线注释措辞更正为“下面 4 根在 net 区显式声明”；
+//                   补充 Done_Sig 未显式声明（隐式 1 位 wire）的隐患说明
+//-------------------------------
 module XR_iic
 (	 
 	 input				clk_sys
@@ -28,10 +21,7 @@ module XR_iic
 	//,output	[7:0]		RdData
 	,input	[63:0]	servo_temp
 	,output	[63:0]	servo_rd
-
 );
-
-
 
 /******************************************************
   net 
@@ -39,12 +29,10 @@ module XR_iic
 wire 	[1:0]		Start_Sig;
 wire 	[7:0]		Addr_Sig;
 wire 	[7:0]		WrData;
+// ctrl 与 com 之间的握手总线（下面 5 根在 net 区显式声明）：
+//   Start_Sig=2'b01 写 / 2'b10 读 / 2'b00 空闲；com 用 Done_Sig 回报一次事务完成
+wire				Done_Sig;		//事务完成回报（原为隐式 1 位 wire，此处显式声明）
 wire	[7:0]		RdData;
-
-
-
-
-
 /******************************************************
 INSTANCE ./iic/XR_iic_ctrl.v	
 ******************************************************/   
@@ -59,11 +47,7 @@ XR_iic_ctrl XR_iic_ctrl_inst (
 		.i2c_rw						(i2c_rw			),
 		.servo_temp					(servo_temp		),
 		.servo_rd					(servo_rd		)
-
  );
- 
- 
- 
  
 /******************************************************
 INSTANCE ./iic/XR_iic_com.v	
@@ -79,21 +63,5 @@ XR_iic_com 		XR_iic_com_inst (
 		.scl							(scl				),
 		.sda							(sda				)
  );
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 endmodule
