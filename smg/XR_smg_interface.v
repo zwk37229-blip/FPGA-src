@@ -11,36 +11,36 @@
 //-------------------------------
 module XR_smg_interface
 (
-    input  CLK,
-    input  RSTn,
-    output [7:0] SMG_Data,
-    output [5:0] Scan_Sig,
-    input  [7:0]  servo7_angle,   // 预留输入，暂未参与显示
-    input  [23:0] Distance,       // 预留输入，暂未参与显示
-    input  [23:0] send_data
+    input  sys_clk,
+    input  sys_rst_n,
+    output [7:0] smg_seg,
+    output [5:0] smg_sel,
+    input  [7:0]  servo_angle_7,   // 预留输入，暂未参与显示
+    input  [23:0] distance_cm,       // 预留输入，暂未参与显示
+    input  [23:0] uplink_data
 );
 
     wire [23:0] display_data;     // 送给数码管显示层的 24bit 数据
 
-    // 显示数据选择：当前选择 send_data 作为显示数据
+    // 显示数据选择：当前选择 uplink_data 作为显示数据
     smg_control_module u_data_select
     (
-        .CLK          (CLK),
-        .RSTn         (RSTn),
+        .CLK          (sys_clk),
+        .RSTn         (sys_rst_n),
         .Number_Sig   (display_data),
-        .servo7_angle (servo7_angle),
-        .Distance     (Distance),
-        .send_data    (send_data)
+        .servo7_angle (servo_angle_7),
+        .Distance     (distance_cm),
+        .send_data    (uplink_data)
     );
 
     // 数码管显示：拆位、段码、位选
     smg_interface u_display
     (
-        .CLK        (CLK),
-        .RSTn       (RSTn),
+        .CLK        (sys_clk),
+        .RSTn       (sys_rst_n),
         .Number_Sig (display_data),
-        .SMG_Data   (SMG_Data),
-        .Scan_Sig   (Scan_Sig)
+        .SMG_Data   (smg_seg),
+        .Scan_Sig   (smg_sel)
     );
 
 endmodule

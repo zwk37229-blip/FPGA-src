@@ -1,0 +1,243 @@
+//====================================================================
+//  XR_FPGA 物理约束文件 (.cst) —— 高云云源软件 (Gowin EDA)
+//--------------------------------------------------------------------
+//  目标器件 : GW5AT-LV60PG484A (ACG138 核心板 FPGA, 位号 U10)
+//  依据     : 1) ACG138 硬件手册_图文版_V0.9.1 (第 6.3/7.1/12/13 章)
+//             2) 03_硬件参考/connector-map.tsv (fpga_ball 列)
+//             3) 核心板/底板原理图
+//  使用方法 : 云源软件中把本文件设为 Physical Constraints File (PDR)
+//--------------------------------------------------------------------
+//  引脚分配总览:
+//   板上外设   sys_clk=F13  uart_a_txd/uart_a_rxd=C13/B13  led_out[3:0]=E13/E14/D14/D15
+//             ir_in[0]=E3(红外接收头)  ir_in[1:2]=H4/G4(拨码)  sys_rst_n=D2(拨码)
+//   小车外设   全部经 P7 40pin GPIO 排针引出 (3.3V, Bank6/7):
+//             数码管 P7.1~P7.16, 电机 P7.17~P7.22, 舵机 P7.23~P7.32,
+//             超声波/大灯 P7.33~P7.35, WIFI串口 P7.36~P7.37
+//   P10/P16 的完整引脚表在文末参考段, 自接外设不够用时查那里
+//====================================================================
+
+//--------------------------------------------------------------------
+// 1. 系统时钟 sys_clk : 50MHz
+//    核心板 U12 有源晶振 -> R119 -> FPGA F13
+//    F13 = B1_T80_P = IOT80A / TPLL0_T_IN1 (PLL 专用时钟输入脚)
+//    注意: 配对引脚 F14 (B1_T80_N) 已被 RK3588 数据线占用 (P2-2),
+//          所以时钟按单端使用, 不要配成差分
+//    Bank1 供电 = 3.3V -> LVCMOS33
+//--------------------------------------------------------------------
+IO_LOC "sys_clk" F13;
+IO_PORT "sys_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+
+// 时序约束建议 (另存 .sdc, 或加进工程 SDC 文件):
+//   create_clock -name sys_clk -period 20 [get_ports sys_clk]
+
+//--------------------------------------------------------------------
+// 2. 复位 sys_rst_n : 拨码开关 KeyIN3 (焊盘 S6) 当复位键
+//    KeyIN3 -> FPGA D2 (B11_L29_N), Bank11 = VCCADJ (默认 3.3V)
+//    按下拉低复位, 平时上拉保持高电平
+//    想换 KeyIN4 (焊盘 S7) 的话, 把 D2 改成 F3 即可
+//--------------------------------------------------------------------
+IO_LOC "sys_rst_n" D2;
+IO_PORT "sys_rst_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+//--------------------------------------------------------------------
+// 3. 调试串口 uart-A : uart_a_txd / uart_a_rxd
+//    经 J2 (USB Hub + CH340E) 与 RK3588 通信, 手册 7.1 节
+//    uart_a_txd = C13 (B1_T93_P)   uart_a_rxd = B13 (B1_T93_N)   Bank1 = 3.3V
+//--------------------------------------------------------------------
+IO_LOC "uart_a_txd" C13;
+IO_PORT "uart_a_txd" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC "uart_a_rxd" B13;
+IO_PORT "uart_a_rxd" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+//--------------------------------------------------------------------
+// 4. 流水灯 led_out[3:0] : 板上 LED0~LED3 (手册 13.1 节), Bank1 = 3.3V
+//    板上还有 LED4~LED7 = B17/B18/B15/B16, 需要 8 灯可自行加
+//    点亮极性(高/低电平亮)以实际测试为准
+//--------------------------------------------------------------------
+IO_LOC "led_out[0]" E13;   // B1_T78_P
+IO_LOC "led_out[1]" E14;   // B1_T78_N
+IO_LOC "led_out[2]" D14;   // B1_T82_P
+IO_LOC "led_out[3]" D15;   // B1_T82_N
+IO_PORT "led_out[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "led_out[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "led_out[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "led_out[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//--------------------------------------------------------------------
+// 5. 传感器 ir_in[2:0] (Bank11, VCCADJ 默认 3.3V)
+//    ir_in[0]  : 板上红外接收头 D30 -> E3 (B11_L33_N)
+//    ir_in[1:2]: 拨码开关 S0/S1 (KeyIN0/1) -> H4/G4 (B11_L45_P/N)
+//    注意: Bank11 供电是 VCCADJ, 可用 S2/P20 调成 1.8V/1.5V,
+//          改电压后 IO_TYPE 要同步改 (LVCMOS18 等)
+//--------------------------------------------------------------------
+IO_LOC "ir_in[0]" E3;
+IO_PORT "ir_in[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "ir_in[1]" H4;
+IO_PORT "ir_in[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_LOC "ir_in[2]" G4;
+IO_PORT "ir_in[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+//--------------------------------------------------------------------
+// 6. 数码管 smg_seg[7:0] + smg_sel[5:0]  (P7 排针, 3.3V Bank6/7)
+//    接线: 段选 smg_seg[7:0] -> P7.1~P7.8 (GPIO0~7)
+//          位选 smg_sel[5:0] -> P7.9/10/13/14/15/16 (GPIO8~13)
+//    共阴/共阳由 RTL 极性决定, 约束无关
+//--------------------------------------------------------------------
+IO_LOC "smg_seg[0]" V15;   // P7.1  GPIO0
+IO_LOC "smg_seg[1]" U15;   // P7.2  GPIO1
+IO_LOC "smg_seg[2]" T15;   // P7.3  GPIO2
+IO_LOC "smg_seg[3]" T14;   // P7.4  GPIO3
+IO_LOC "smg_seg[4]" U16;   // P7.5  GPIO4
+IO_LOC "smg_seg[5]" N15;   // P7.6  GPIO5
+IO_LOC "smg_seg[6]" P16;   // P7.7  GPIO6
+IO_LOC "smg_seg[7]" R17;   // P7.8  GPIO7
+IO_LOC "smg_sel[0]" R18;   // P7.9  GPIO8
+IO_LOC "smg_sel[1]" T18;   // P7.10 GPIO9
+IO_LOC "smg_sel[2]" N13;   // P7.13 GPIO10
+IO_LOC "smg_sel[3]" N14;   // P7.14 GPIO11
+IO_LOC "smg_sel[4]" P14;   // P7.15 GPIO12
+IO_LOC "smg_sel[5]" R14;   // P7.16 GPIO13
+IO_PORT "smg_seg[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_seg[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "smg_sel[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//--------------------------------------------------------------------
+// 7. 电机驱动 motor_drv[3:0] + motor_ena_l/motor_ena_r  (P7 排针, 3.3V Bank6/7)
+//    接线: motor_drv[3:0] -> P7.17~P7.20, motor_ena_l/motor_ena_r -> P7.21/22
+//    接电机驱动板时注意共地; 3.3V 逻辑对常见 L298N/TB6612 板兼容
+//--------------------------------------------------------------------
+IO_LOC "motor_drv[0]" P15;   // P7.17 GPIO14
+IO_LOC "motor_drv[1]" R16;   // P7.18 GPIO15
+IO_LOC "motor_drv[2]" N17;   // P7.19 GPIO16
+IO_LOC "motor_drv[3]" P17;   // P7.20 GPIO17
+IO_LOC "motor_ena_l" P20;        // P7.21 GPIO18
+IO_LOC "motor_ena_r" V13;        // P7.22 GPIO19
+IO_PORT "motor_drv[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "motor_drv[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "motor_drv[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "motor_drv[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "motor_ena_l" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "motor_ena_r" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//--------------------------------------------------------------------
+// 8. 舵机 servo_pwm[7:0]  (P7 排针, 3.3V Bank6/7)
+//    接线: servo_pwm[7:0] -> P7.23~P7.28 + P7.31/32 (P7.29/30 是 3.3V/GND,
+//          舵机供电从 P7.29 取 3.3V 只够小舵机, 大舵机请外部供电共地)
+//--------------------------------------------------------------------
+IO_LOC "servo_pwm[0]" P19;   // P7.23 GPIO20
+IO_LOC "servo_pwm[1]" R19;   // P7.24 GPIO21
+IO_LOC "servo_pwm[2]" T21;   // P7.25 GPIO22
+IO_LOC "servo_pwm[3]" U21;   // P7.26 GPIO23
+IO_LOC "servo_pwm[4]" W16;   // P7.27 GPIO24
+IO_LOC "servo_pwm[5]" W15;   // P7.28 GPIO25
+IO_LOC "servo_pwm[6]" W21;   // P7.31 GPIO26
+IO_LOC "servo_pwm[7]" W22;   // P7.32 GPIO27
+IO_PORT "servo_pwm[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "servo_pwm[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//--------------------------------------------------------------------
+// 9. 超声波 echo_in / trig_out + 大灯 head_led  (P7 排针, 3.3V Bank6/7)
+//    接线: echo_in -> P7.33, trig_out -> P7.34, head_led -> P7.35
+//    echo_in 是 echo 输入, 空闲为低所以下拉; 接 HC-SR04 需注意其 echo
+//    是 5V 电平, 最好经电平转换再接 3.3V 排针
+//--------------------------------------------------------------------
+IO_LOC "echo_in" Y17;    // P7.33 GPIO28
+IO_LOC "trig_out" Y16;    // P7.34 GPIO29
+IO_LOC "head_led" AA20;  // P7.35 GPIO30
+IO_PORT "echo_in" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
+IO_PORT "trig_out" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_PORT "head_led" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//--------------------------------------------------------------------
+// 10. WIFI 串口 uart-B : uart_b_rxd / uart_b_txd  (P7 排针, 3.3V Bank6/7)
+//     接线: uart_b_rxd -> P7.36, uart_b_txd -> P7.37
+//     WIFI 模块多是 3.3V 电平, 可直接接; 若是 5V 串口需电平转换
+//--------------------------------------------------------------------
+IO_LOC "uart_b_rxd" AA21;   // P7.36 GPIO31
+IO_LOC "uart_b_txd" AA16;   // P7.37 GPIO32
+IO_PORT "uart_b_rxd" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+IO_PORT "uart_b_txd" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+//====================================================================
+//  参考 : P7 剩余引脚与 P10 / P16 完整引脚表 (未约束, 自接外设时用)
+//--------------------------------------------------------------------
+//  P7 剩余 (P7.38/39/40): GPIO33=AA15  GPIO34=AB17  GPIO35=AB16
+//  P7 电源脚: P7.11=5V  P7.12=GND  P7.29=3.3V  P7.30=GND
+//
+//  P10 (24pin, 手册 12.2 节):
+//    1=B1_T87_N=D16  2=B1_T87_P=E16  3=B1_T89_N=E17  4=B1_T89_P=F16
+//    5=B1_T99_N=A16  6=B1_T99_P=A15  7=B1_T80_N=F14  8=NetP10_8(专用)
+//    9=B2_T144_N=G22 10=B2_T144_P=G21                (Bank2, 1.8V)
+//    11=B11_L27_N=D1 12=B11_L27_P=E1  13=B11_L39_N=J2 14=B11_L39_P=K2
+//    15=B11_L31_N=F1 16=B11_L31_P=G1  17=B11_L23_N=A1 18=B11_L23_P=B1
+//    19=B11_L37_N=G2 20=B11_L37_P=H2                  (Bank11, VCCADJ)
+//    21=GND 22=3.3V 23=GND 24=3.3V
+//    注意: P10 的 1~7 脚与 P2 板对板连接器共用同一批 FPGA 脚
+//
+//  P16 FMC LPC (72 I/O = 36 对 P/N, Bank4/5/8 = VCCADJ, 手册 12.3/12.4):
+//    FMC脚   FPGA球(P/N)   网络        bank
+//    C10     M21/L21       B5_B68      5
+//    C14     K21/K22       B5_B59      5
+//    C18     N18/N19       B5_B72      5
+//    C22     U20/V20       B8_B95      8
+//    C26     N20/M20       B5_B70      5
+//    D8      L19/L20       B5_B61      5   (L19/L20=GCLKT_4/GCLKC_4)
+//    D11     L16/K16       B4_R34      4
+//    D14     G15/G16       B4_R24      4
+//    D17     H17/H18       B4_R32      4
+//    D20     V18/V19       B8_B81      8
+//    D23     H13/G13       B4_R20      4
+//    D26     K13/K14       B4_R36      4
+//    G2      Y18/Y19       B8_B87      8
+//    G6      W19/W20       B8_B93      8
+//    G9      M15/M16       B5_B52      5
+//    G12     N22/M22       B5_B63      5
+//    G15     G17/G18       B4_R30      4
+//    G18     H20/G20       B5_B43      5
+//    G21     M18/L18       B5_B66      5
+//    G24     M13/L13       B5_B50      5
+//    G27     K18/K19       B5_B57      5   (K18/K19=GCLKT_6/GCLKC_6)
+//    G30     K17/J17       B5_B39      5
+//    G33     J19/H19       B5_B41      5   (J19/H19=GCLKT_7/GCLKC_7)
+//    G36     L14/L15       B5_B48      5
+//    G39     J20/J21       B5_B54      5   (J20/J21=GCLKT_5/GCLKC_5)
+//    H4      AA19/AB20     B8_B85      8
+//    H7      AB21/AB22     B8_B97      8
+//    H10     Y21/Y22       B8_B99      8
+//    H13     J22/H22       B5_B45      5
+//    H16     J15/H15       B4_R22      4
+//    H19     J14/H14       B4_R26      4
+//    H22     U17/U18       B8_B75      8
+//    H25     V17/W17       B8_B79      8
+//    H28     AA18/AB18     B8_B77      8
+//    H31     AB15/AA14     B8_B89      8
+//    H34     W14/V14       B8_B91      8
+//    C35/C37=12V  G39/H40=VCCADJ/VCC3P3  C39=FMC-PRSNT
+//    D32/D36/D38/D40=FMC_TDI/FMC_TDO(与 JTAG 相关)
+//
+//  参考: FPGA 配置/JTAG 专用管脚 (用户设计一般不要约束)
+//   FPGA_TCK=V12  FPGA_TMS=T13  FPGA_TDI=R13  FPGA_TDO=U13
+//   RECONFIG_N=N12  READY=U12  DONE=G11  MODE[2:0]=U9/U10/U11
+//   MSPI_CS=L12  MSPI_CLK=T19  MSPI_MOSI=P22  MSPI_MISO=R22
+//   配置模式: MODE[2:0]=001 (Master SPI, W25Q128 配置 Flash)
+//  备选时钟 (原理图 6.3 节):
+//   PL_CLK_P/N = D17/C17 (RK3588 给 FPGA 的时钟, GCLKT_0/GCLKC_0)
+//   MGT_CLK0_P/N = F6/E6   MGT_CLK1_P/N = F10/E10 (MGT 参考时钟)
+//====================================================================
