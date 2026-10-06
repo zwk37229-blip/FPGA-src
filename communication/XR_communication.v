@@ -2,7 +2,7 @@
 //-------------------------------
 //school：SUAT
 //writer：jc
-//Date：2026-09-27 14:31
+//Date：2026-10-06 20:49
 //Module Name: XR_communication
 //Description: 串口指令解析器。负责把收到的字节组装成 FF-XX-XX-XX-FF 数据帧并
 //             翻译成各执行机构的控制量：手动电机（10 种动作）、8 路舵机角度、
@@ -10,8 +10,11 @@
 //             帧组装：rx_bit_cnt==152 时取样 rx_byte，FF 复位字节索引，3 个数据字节
 //             依次装入 rx_buf[0..2]；译码每个时钟执行（不受 rx_bit_cnt 门控）。
 //             led_cmd 为旧版指示灯输出（XR_led 已改用 motor_led），保留端口。
-//Revision：1.2.0
-//Revision change：v1.2.0----指令分发 if-else 链改为 case 结构并全常量命名；
+//Revision：1.3.0
+//Revision change：v1.3.0----右前/右后(07/08) 的 led_cmd 与电机码统一：
+//                            右前 0110→1010、右后 1001→0101，仅改 LED 显示
+//                            一致性，电机动作与速度不变
+//                   v1.2.0----指令分发 if-else 链改为 case 结构并全常量命名；
 //                            8 路舵机 case 项合并为按通道号计算字节位；
 //                            帧组装分支合并、内部信号改名、注释全部重写
 //-------------------------------
@@ -193,8 +196,8 @@ begin
 					P_MOVE_STOP		: begin led_cmd <= P_MOTOR_STOP;	motor_cmd <= P_MOTOR_STOP;		speed_l <= P_SPEED_STOP;	speed_r <= P_SPEED_STOP;	end	// 停止
 					P_MOVE_FWD_L	: begin led_cmd <= P_MOTOR_FWD;		motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_DEFAULT;	speed_r <= P_SPEED_MAX;		end	// 左前
 					P_MOVE_BACK_L	: begin led_cmd <= P_MOTOR_BACK;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_DEFAULT;	speed_r <= P_SPEED_MAX;		end	// 左后
-					P_MOVE_FWD_R	: begin led_cmd <= P_MOTOR_TURN_L;	motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end	// 右前（原设计 LED 码与电机码不一致，保留）
-					P_MOVE_BACK_R	: begin led_cmd <= P_MOTOR_TURN_R;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end	// 右后（同上）
+					P_MOVE_FWD_R	: begin led_cmd <= P_MOTOR_FWD;		motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end	// 右前
+					P_MOVE_BACK_R	: begin led_cmd <= P_MOTOR_BACK;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end	// 右后
 					default			: begin led_cmd <= P_MOTOR_STOP;	motor_cmd <= P_MOTOR_STOP;		speed_l <= P_SPEED_STOP;	speed_r <= P_SPEED_STOP;	end	// 其余：停止
 				endcase
 			end

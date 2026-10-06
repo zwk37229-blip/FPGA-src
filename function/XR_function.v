@@ -2,7 +2,7 @@
 //=============================================================
 //school：SUAT
 //writer：jc
-//Date：2026-09-27 18:02
+//Date：2026-10-06 20:49
 //Module Name：XR_function
 //Description：功能层顶层汇总模块。将红外循迹避障、超声波测距
 //             避障、控制模式选择、电机驱动、舵机驱动与 LED 显示
@@ -11,6 +11,11 @@
 //             出最终电机与 LED 数据，送执行器件。本模块仅做例化
 //             连线，无独立逻辑。旧版上传标志 send_req 接口在原
 //             版本中即被注释废弃，此处不再保留。
+//Revision：1.3.0  功能优化：雷达/摇头自动模式（mode_cmd=0100/0111）
+//             的电机速度改由超声波避障模块 avoid_speed 供给（分级
+//             减速），其余模式仍取串口速度 speed_l/speed_r；新增
+//             avoid_speed / motor_speed_l / motor_speed_r 连线与
+//             模式码常量
 //Revision：1.2.0  内部连线改名、wire 合并声明、例化按数据流
 //             重排、端口连接行重排、注释重写；端口与连接关系
 //             均不变
@@ -51,6 +56,19 @@ wire [3:0] mode_line;           //红外巡线电机码（XR_IR 输出）
 wire [3:0] mode_ir_avoid;       //红外避障电机码（XR_IR 输出）
 wire [3:0] mode_radar;          //超声波避障电机码（XR_ultrasonic 输出）
 wire [3:0] mode_wave;           //超声波摇头避障电机码（XR_ultrasonic 输出）
+wire [10:0] avoid_speed;        //超声波避障速度（分级减速，XR_ultrasonic 输出）
+wire [10:0] motor_speed_l;      //最终左轮速度（雷达/摇头模式取避障速度）
+wire [10:0] motor_speed_r;      //最终右轮速度（雷达/摇头模式取避障速度）
+
+//----- 模式码常量（与 XR_communication 一致）-----
+localparam P_MODE_RADAR	= 4'b0100;		//超声波避障
+localparam P_MODE_WAVE	= 4'b0111;		//超声波摇头避障
+
+//----- 速度来源选择 -----
+// 雷达/摇头自动模式下速度由避障模块按距离分级给出，
+// 其余模式（手动/手势/巡线/红外避障/雷达数据）仍取串口速度
+assign motor_speed_l = ((mode_cmd == P_MODE_RADAR) || (mode_cmd == P_MODE_WAVE)) ? avoid_speed : speed_l;
+assign motor_speed_r = ((mode_cmd == P_MODE_RADAR) || (mode_cmd == P_MODE_WAVE)) ? avoid_speed : speed_r;
 
 //----- 传感输入处理 -----
 // 红外循迹/避障：ir_in[0] 无反射停车、有反射前进；ir_in[2:1] 按压线
@@ -79,6 +97,7 @@ XR_ultrasonic XR_ultrasonic_inst
     ,.send_data             (uplink_data     )
     ,.motor_AvoidByRadar    (mode_radar    )
     ,.motor_Wave_Avoidance  (mode_wave     )
+    ,.avoid_speed           (avoid_speed   )
 );
 
 //----- 模式选择 -----
@@ -101,12 +120,13 @@ XR_motor_led_process XR_motor_led_process_inst
 
 //----- 执行器件 -----
 // 双路直流电机 PWM 驱动：ena/enb 脉宽 = (speed+1)x20ns
+// 速度取 motor_speed_l/r：雷达/摇头模式为避障分级速度
 XR_motor XR_motor_inst
 (
      .clk_sys    (sys_clk    )
     ,.rst_n      (sys_rst_n      )
-    ,.speed_a    (speed_l    )
-    ,.speed_b    (speed_r    )
+    ,.speed_a    (motor_speed_l    )
+    ,.speed_b    (motor_speed_r    )
     ,.ena        (motor_ena_l        )
     ,.enb        (motor_ena_r        )
     ,.motor_led  (mode_led   )

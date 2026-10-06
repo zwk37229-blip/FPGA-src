@@ -1,15 +1,16 @@
 `timescale 1ns / 1ps
 //-------------------------------
 //school：SUAT
-//writer：zwk
-//Date：2026-09-22 20:45
+//writer：jc
+//Date：2026-10-06 20:49
 //Module Name: XR_uart_ctrl
 //Description: 串口发送控制器，周期性把 send_data 打包为 FF-XX-XX-XX-FF 上传，接收时让出总线
-//Revision：1.2.2
-//Revision change ： 删除演示用的问候串与接收回显，仅保留数据包上传通道；补充低电平复位
-//                   v1.2.0----删除 store[] 问候串和 data_sel 透传逻辑，精简为遥测上传
-//                   v1.2.1----新增 rst_n 低复位，上传间隔参数化
+//Revision：1.2.3
+//Revision change ： v1.2.3----上传间隔 3.4s→100ms（20'h7FFFF→20'h3BEC），
+//                              协议与其余逻辑不变
 //                   v1.2.2----用 case 取代 send_reg[] 数组，触发时锁存 send_data 快照
+//                   v1.2.1----新增 rst_n 低复位，上传间隔参数化
+//                   v1.2.0----删除 store[] 问候串和 data_sel 透传逻辑，精简为遥测上传
 //-------------------------------
 module XR_uart_ctrl
 (
@@ -30,7 +31,7 @@ localparam ST_DONE  = 3'b010;   //一包发送完成
 
 localparam PKT_LAST    = 3'd4;      //数据包最后一个字节的索引
 localparam BYTE_WAIT   = 8'd254;    //一个字节发送所需等待拍数（大于168）
-localparam SEND_INTERVAL = 20'h7ffff; //两次上传之间的间隔拍数
+localparam SEND_INTERVAL = 20'h3BEC; //两次上传之间的间隔拍数(15340@153.4kHz≈100ms)
 
 /******************************************************
    register 
