@@ -1,15 +1,17 @@
-//=============================================================
-// XR_FPGA 时序约束 (Gowin SDC)
-// sys_clk: 50MHz 有源晶振 (F13, 单端, 设计中无 PLL, 直接分频使用)
-//=============================================================
+# Single-clock timing constraints, 2026-10-07. Gowin SUG940.
+# All active sequential logic uses sys_clk; UART tick is a clock enable.
 create_clock -name sys_clk -period 20.000 -waveform {0 10.000} [get_ports {sys_clk}]
 
-//---- 分频时钟: uart_clk_16x (XR_uart_clkdiv 计数器分频, 50MHz/326 ≈ 153.4kHz) ----
-//---- Gowin 网表中生成时钟挂网络名(get_nets), 不用层次引脚名(get_pins) ----
-create_generated_clock -name uart_clk_16x -source [get_ports {sys_clk}] -master_clock sys_clk -divide_by 326 [get_nets {uart_clk_16x}]
+# External asynchronous inputs: raw data fans out only to synchronizer first stages.
+# This excludes external arrival timing, NOT synchronizer stage1 -> stage2 timing.
+# sys_rst_n is an asynchronous reset; internal deassertion is synchronized.
+set_false_path -from [get_ports {sys_rst_n uart_a_rxd echo_in echo_left echo_right enc_l_a enc_l_b enc_r_a enc_r_b ir_in[*]}]
 
-//---- 分频时钟: tick_clk (init 模块内部分频, 50MHz/4096 ≈ 12207Hz, 内部计时/流水灯逻辑用作时钟) ----
-create_generated_clock -name tick_clk -source [get_ports {sys_clk}] -master_clock sys_clk -divide_by 4096 [get_nets {u_init/tick_clk}]
+# These pins drive asynchronous consumers (no forwarded/sampling clock interface).
+# No invented board setup/hold budget. Internal register paths remain timed at 50MHz.
+set_false_path -to [get_ports {uart_a_txd motor_drv[*] motor_ena_l motor_ena_r led_out[*] head_led smg_seg[*] smg_sel[*] trig_out trig_left trig_right}]
 
-//---- 三个时钟域互相异步: 消除跨域伪违例 (IIC→UART、init 的 led_boot/init_done 跨域输出等) ----
-set_clock_groups -asynchronous -group {sys_clk} -group {uart_clk_16x} -group {tick_clk}
+# No generated UART/init clock, no asynchronous clock groups, no blanket reg-to-reg exceptions.
+# After Gowin P&R: check every collection matches, report_clocks contains only sys_clk,
+# inspect unconstrained paths, synchronizer placement, setup/hold and reset recovery/removal.
+# This file does not prove the physical design meets timing.

@@ -1,6 +1,7 @@
 // XR_FPGA / GW5AT-LV60PG484A / ACG138
 // Date: 2026-10-07; writer: jc
 // Three fixed ultrasound sensors, all I/O below uses 3.3V logic.
+// UART A only: RX=B13, TX=C13; former B pins AA21/AA16 released.
 // Front: Echo=Y17/P7.33, Trig=Y16/P7.34.
 // Left:  Echo=R19/P7.24, Trig=P19/P7.23.
 // Right: Echo=U21/P7.26, Trig=T21/P7.25.
@@ -84,10 +85,6 @@ IO_LOC "head_led" AA20;  // P7.35 GPIO30
 IO_PORT "echo_in" IO_TYPE=LVCMOS33 PULL_MODE=DOWN;
 IO_PORT "trig_out" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 IO_PORT "head_led" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
-IO_LOC "uart_b_rxd" AA21;   // P7.36 GPIO31
-IO_LOC "uart_b_txd" AA16;   // P7.37 GPIO32
-IO_PORT "uart_b_rxd" IO_TYPE=LVCMOS33 PULL_MODE=UP;
-IO_PORT "uart_b_txd" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 IO_LOC "enc_l_a" D1;    // P10.11 B11_L27_N
 IO_LOC "enc_l_b" E1;    // P10.12 B11_L27_P
 IO_LOC "enc_r_a" J2;    // P10.13 B11_L39_N

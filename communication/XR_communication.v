@@ -1,166 +1,105 @@
-`timescale 1ns / 1ps
-//=============================================================
+`timescale 1ns/1ps
 // school: SUAT
 // writer: jc
-// Date: 2026-10-07 14:19
+// Date: 2026-10-07 16:56
 // Module Name: XR_communication
-// Revision: 1.4.1
-// Revision change: 仅完善中文注释和阅读结构，功能、端口、参数数值均不变。
-//=============================================================
-// 【模块职责】
-// 从串口接收层提供的字节中组装FF-CMD-D1-D2-FF五字节帧，只在尾FF到达后执行。
-// 不负责物理串口位采样，也不直接产生电机PWM。数据字段仍不能包含FF，没有CRC或转义。
-// 【端口说明】
-// uart_clk_16x：串口16倍采样时钟；sys_rst_n：低有效复位。
-// rx_byte：已接收字节；rx_bit_cnt：接收单个字节的采样计数，152表示该字节可以取用，
-// 不是“整个五字节帧已完成”。byte_seen防止计数152保持多拍时重复取同一字节。
-// mode_cmd：功能模式；motor_cmd：手动方向建议；speed_l/r：左右目标刻度。
-// led_cmd：旧LED控制接口；send_req：沿用旧发送选择编码，1为空闲选择、9为数据上传选择，
-// 具体是否发包还取决于XR_uart；head_led：车灯，复位关闭。
-// 【协议命令】
-// CMD=00：手动运动，D1选择动作，执行时切回手动，所以停止命令可以退出自动避障。
-// 动作00停车、01前进、02后退、03/04原地左右转、05~08双轮同向差速弧线、
-// 09/0A显式原地左右转。D2当前不参与这些动作计算。
-// CMD=13：切模式，D1=1手势、2循迹、3红外避障、4/7三探头避障、8距离数据模式。
-// CMD=05：D1=0开灯，1关灯。旧CMD=01/32/33及未知命令忽略，不能改变运动。
-// 【限制】
-// 等完整帧提交避免半帧提前执行，但没有校验和，仍不能发现所有数据损坏。
-// 没有帧间超时，未完成的帧可能保留等待；FF可用于重新对齐。
-// 部分保留localparam已不参与当前分支，例如P_SPEED_DEFAULT不是现行复位速度；以执行代码为准。
+// Revision: 3.0.0
 
-module XR_communication(
-    input uart_clk_16x,input [7:0] rx_byte,input [7:0] rx_bit_cnt,input sys_rst_n,
-    output reg [3:0] led_cmd,output reg [3:0] mode_cmd,output reg [3:0] motor_cmd,
-    output reg [3:0] send_req,output reg [10:0] speed_l,output reg [10:0] speed_r,
-    output reg head_led
+// 【职责】只解释已通过CRC的完整消息，并保证每次握手都产生一条回复。
+// uart_clk_16x只是保留的端口名，实际连接50MHz系统时钟。
+// 回复负载第0字节CMD、第1字节结果、第2字节生效模式、第3字节命令方向。
+// 结果0接受、1未知CMD、2参数错误、3类型错误、4长度错误。
+// 回复“接受”不保证电机已启动：测距无效、障碍过近、换向等待仍会禁止运动。
+// 【手动失联】只有合法CMD00刷新计时；灯光、坏包和未知命令都不能续命。
+// 手动运动默认500ms期限，独立于回复反压计时；到期清方向/速度并锁存超时标志。
+// 新合法手动命令可恢复，切入合法其他模式清标志并取消手动期限。
+// 本地自动避障不依赖上位机心跳；这不是编码器断线或堵转保护。
+module XR_communication #(parameter integer P_MANUAL_TIMEOUT_CLKS=25000000)(
+ input uart_clk_16x,input sys_rst_n,
+ output reg [3:0] led_cmd,output reg [3:0] mode_cmd,output reg [3:0] motor_cmd,
+ output reg [10:0] speed_l,output reg [10:0] speed_r,output reg head_led,
+ input [23:0] frame_data,input frame_valid,output frame_ready,
+ input [7:0] frame_type,frame_length,frame_seq,
+ output reg [31:0] ack_data,output reg [7:0] ack_seq,
+ output reg ack_valid,input ack_ready,
+ output reg manual_timeout,output reg [7:0] last_command_seq
 );
-localparam	P_FRAME_TAIL	= 8'hFF;
-// 以下沿用协议常量；P_FRAME_END_CNT=152是单字节采样时刻，不是整帧完成通知。
-localparam	P_FRAME_END_CNT	= 8'd152;
-localparam	P_BUF_LAST_IDX	= 2'd2;
-localparam	P_CMD_MANUAL		= 8'h00;
-localparam	P_CMD_MODE_SWITCH	= 8'h13;
-localparam	P_CMD_HEADLIGHT		= 8'h05;
-localparam	P_MOVE_FWD		= 8'h01;
-localparam	P_MOVE_BACK		= 8'h02;
-localparam	P_MOVE_TURN_L	= 8'h03;
-localparam	P_MOVE_TURN_R	= 8'h04;
-localparam	P_MOVE_STOP		= 8'h00;
-localparam	P_MOVE_FWD_L	= 8'h05;
-localparam	P_MOVE_BACK_L	= 8'h06;
-localparam	P_MOVE_FWD_R	= 8'h07;
-localparam	P_MOVE_BACK_R	= 8'h08;
-localparam P_MOVE_SPIN_L = 8'h09;
-localparam P_MOVE_SPIN_R = 8'h0A;
-localparam	P_MOTOR_FWD		= 4'b1010;
-localparam	P_MOTOR_BACK	= 4'b0101;
-localparam	P_MOTOR_TURN_L	= 4'b0110;
-localparam	P_MOTOR_TURN_R	= 4'b1001;
-localparam	P_MOTOR_STOP	= 4'b0000;
-localparam	P_SPEED_DEFAULT	= 11'd835;
-localparam	P_SPEED_MAX		= 11'd1020;
-localparam	P_SPEED_RESET	= 11'd2040;
-localparam	P_SPEED_STOP	= 11'd0;
-localparam	P_CMDM_FOLLOW		= 8'h01;
-localparam	P_CMDM_LINE			= 8'h02;
-localparam	P_CMDM_IR_AVOID		= 8'h03;
-localparam	P_CMDM_RADAR		= 8'h04;
-localparam	P_CMDM_WAVE			= 8'h07;
-localparam	P_CMDM_RADAR_MODE	= 8'h08;
-localparam	P_MODE_MANUAL		= 4'b0000;
-localparam	P_MODE_FOLLOW		= 4'b0001;
-localparam	P_MODE_LINE			= 4'b0010;
-localparam	P_MODE_IR_AVOID		= 4'b0011;
-localparam	P_MODE_RADAR		= 4'b0100;
-localparam	P_MODE_WAVE			= 4'b0111;
-localparam	P_MODE_RADAR_MODE	= 4'b1000;
-localparam	P_LIGHT_ON	= 8'h00;
-localparam	P_LIGHT_OFF	= 8'h01;
-localparam	P_LED_OFF		= 4'b0000;
-localparam	P_SEND_IDLE		= 4'b0001;
-localparam	P_SEND_UPLOAD	= 4'b1001;
-// frame_idx：0等头FF，1收CMD，2收D1，3收D2，4核对尾FF。
-reg [2:0] frame_idx;
-// 三个字段先缓存；data2当前保留用于结构对齐，现有运动命令没有使用它。
-reg [7:0] command,data1,data2;
-// 同一字节只处理一次：离开计数152后才允许下一次取字节。
-reg byte_seen;
-// 解析和命令寄存器在串口时钟域更新；本次注释不改变原工程跨时钟连接方式。
-always @(posedge uart_clk_16x or negedge sys_rst_n) begin
-// 复位为手动停车，左右目标0；并非旧代码中的默认835。
-    if(!sys_rst_n) begin
-        frame_idx<=0; command<=0; data1<=0; data2<=0; byte_seen<=0;
-        led_cmd<=0; mode_cmd<=0; motor_cmd<=0; speed_l<=0; speed_r<=0;
-        send_req<=4'b0001; head_led<=0;
-    end else begin
-// 接收计数离开字节完成位置，解除上一字节的取用标记。
-        if(rx_bit_cnt!=152) byte_seen<=0;
-        if(rx_bit_cnt==152 && !byte_seen) begin
-            byte_seen<=1;
-// 只有收到一个新字节才推进帧状态；空闲的时钟不会重复执行旧命令。
-            case(frame_idx)
-// 第0步等FF；其他噪声字节丢弃。
-            0: if(rx_byte==8'hFF) frame_idx<=1;
-// 第1步收CMD；连续FF保持在等CMD，不把FF当命令。
-            1: if(rx_byte!=8'hFF) begin command<=rx_byte; frame_idx<=2; end
-// 第2步收D1；提前出现FF视为重新遇到帧头。
-            2: if(rx_byte==8'hFF) frame_idx<=1; else begin data1<=rx_byte; frame_idx<=3; end
-// 第3步收D2；这里仅缓存，仍没有执行运动。
-            3: if(rx_byte==8'hFF) frame_idx<=1; else begin data2<=rx_byte; frame_idx<=4; end
-// 第4步必须是尾FF才提交；尾字节错误则本帧不执行，回到找帧头。
-            4: begin
-                frame_idx<=0;
-                if(rx_byte==8'hFF) begin
-                    case(command)
-// 完整手动帧先退出自动模式；下面动作表设置方向与目标，最终仍受功能层安全裁决。
-                    P_CMD_MANUAL: begin
-                        mode_cmd<=P_MODE_MANUAL; send_req<=P_SEND_IDLE;
-// 左右弧线的两轮同方向、速度不同；原地转向是两轮反方向，不能混为一谈。
-case(data1)
-					P_MOVE_FWD		: begin led_cmd <= P_MOTOR_FWD;		motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_MAX;		end
-					P_MOVE_BACK		: begin led_cmd <= P_MOTOR_BACK;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_MAX;		end
-					P_MOVE_TURN_L	: begin led_cmd <= P_MOTOR_TURN_L;	motor_cmd <= P_MOTOR_TURN_L;	speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_MAX;		end
-					P_MOVE_TURN_R	: begin led_cmd <= P_MOTOR_TURN_R;	motor_cmd <= P_MOTOR_TURN_R;	speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_MAX;		end
-					P_MOVE_STOP		: begin led_cmd <= P_MOTOR_STOP;	motor_cmd <= P_MOTOR_STOP;		speed_l <= P_SPEED_STOP;	speed_r <= P_SPEED_STOP;	end
-					P_MOVE_FWD_L	: begin led_cmd <= P_MOTOR_FWD;		motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_DEFAULT;	speed_r <= P_SPEED_MAX;		end
-					P_MOVE_BACK_L	: begin led_cmd <= P_MOTOR_BACK;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_DEFAULT;	speed_r <= P_SPEED_MAX;		end
-					P_MOVE_FWD_R	: begin led_cmd <= P_MOTOR_FWD;		motor_cmd <= P_MOTOR_FWD;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end
-					P_MOVE_BACK_R	: begin led_cmd <= P_MOTOR_BACK;	motor_cmd <= P_MOTOR_BACK;		speed_l <= P_SPEED_MAX;		speed_r <= P_SPEED_DEFAULT;	end
-					P_MOVE_SPIN_L : begin led_cmd <= P_MOTOR_TURN_L; motor_cmd <= P_MOTOR_TURN_L; speed_l <= P_SPEED_MAX; speed_r <= P_SPEED_MAX; end
-					P_MOVE_SPIN_R : begin led_cmd <= P_MOTOR_TURN_R; motor_cmd <= P_MOTOR_TURN_R; speed_l <= P_SPEED_MAX; speed_r <= P_SPEED_MAX; end
-					default			: begin led_cmd <= P_MOTOR_STOP;	motor_cmd <= P_MOTOR_STOP;		speed_l <= P_SPEED_STOP;	speed_r <= P_SPEED_STOP;	end
-				endcase
-                    end
-// 切模式先撤销旧手动方向，避免新模式误继承。自动速度在功能层由avoid_speed覆盖。
-                    P_CMD_MODE_SWITCH: begin
-                        motor_cmd<=0; led_cmd<=0;
-                        speed_l<=P_SPEED_RESET; speed_r<=P_SPEED_RESET;
-                        case(data1)
-                            1: begin mode_cmd<=1; send_req<=P_SEND_IDLE; end
-                            2: begin mode_cmd<=2; send_req<=P_SEND_IDLE; end
-                            3: begin mode_cmd<=3; send_req<=P_SEND_IDLE; end
-                            4: begin mode_cmd<=4; send_req<=P_SEND_UPLOAD; end
-// 旧模式7仅兼容编号，不再转动探头；和模式4共用同一个三路避障会话。
-                            7: begin mode_cmd<=7; send_req<=P_SEND_UPLOAD; end
-// 模式8上传前方距离，功能层把此模式视为不可运动。
-                            8: begin mode_cmd<=8; send_req<=P_SEND_UPLOAD; end
-                            default: begin mode_cmd<=0; speed_l<=0; speed_r<=0; send_req<=P_SEND_IDLE; end
-                        endcase
-                    end
-// 只改变车灯，不退出自动或重写电机方向；D1=0开灯，D1=1关灯。
-                    P_CMD_HEADLIGHT: begin
-                        if(data1==0) head_led<=1;
-                        else if(data1==1) head_led<=0;
-                    end
+localparam P_MOTOR_FWD=4'ha,P_MOTOR_BACK=4'h5,P_MOTOR_TURN_L=4'h6,P_MOTOR_TURN_R=4'h9,P_MOTOR_STOP=4'h0;
+localparam P_SPEED_DEFAULT=11'd835,P_SPEED_MAX=11'd1020;
+wire [7:0] command=frame_data[23:16],data1=frame_data[15:8];
+assign frame_ready=sys_rst_n && (!ack_valid || ack_ready);
+// 先把动作号解释成电机方向。LED与方向复用同一个结果，避免右前/右后灯码分歧。
+function [3:0] manual_direction;
+ input [7:0] action;
+ begin
+  case(action)
+   8'h01,8'h05,8'h07:manual_direction=P_MOTOR_FWD;
+   8'h02,8'h06,8'h08:manual_direction=P_MOTOR_BACK;
+   8'h03,8'h09:manual_direction=P_MOTOR_TURN_L;
+   8'h04,8'h0a:manual_direction=P_MOTOR_TURN_R;
+   default:manual_direction=P_MOTOR_STOP;
+  endcase
+ end
+endfunction
+wire [3:0] manual_motor=manual_direction(data1);
+// 差速弧线仍是两轮同方向，只降低内侧轮目标；这些刻度不是实际转速或PWM百分比。
+wire [10:0] manual_left=(manual_motor==P_MOTOR_STOP)?11'd0:
+ ((data1==8'h05 || data1==8'h06)?P_SPEED_DEFAULT:P_SPEED_MAX);
+wire [10:0] manual_right=(manual_motor==P_MOTOR_STOP)?11'd0:
+ ((data1==8'h07 || data1==8'h08)?P_SPEED_DEFAULT:P_SPEED_MAX);
 
-// 旧角度命令和未知CMD完整收到后仍无动作，保持现有运动/模式。
-                    default: begin end
-                    endcase
-                end
-            end
-            default: frame_idx<=0;
-            endcase
-        end
-    end
+
+wire good_mode=(data1==1 || data1==2 || data1==3 || data1==4 || data1==7 || data1==8);
+wire [7:0] result=(frame_type!=8'h10)?8'd3:(frame_length!=3)?8'd4:
+ (command==0)?((data1<=10)?8'd0:8'd2):
+ (command==19)?(good_mode?8'd0:8'd2):
+ (command==5)?((data1<=1)?8'd0:8'd2):8'd1;
+wire accept=frame_valid && frame_ready;
+wire manual_accept=accept && result==0 && command==0;
+wire mode_accept=accept && result==0 && command==19;
+reg armed;reg [31:0] age;
+wire expired=armed && age>=P_MANUAL_TIMEOUT_CLKS-1;
+always @(posedge uart_clk_16x or negedge sys_rst_n)begin
+ if(!sys_rst_n)begin
+  led_cmd<=0;mode_cmd<=0;motor_cmd<=0;speed_l<=0;speed_r<=0;head_led<=0;
+  ack_data<=0;ack_seq<=0;ack_valid<=0;manual_timeout<=0;last_command_seq<=0;
+  armed<=0;age<=0;
+ end else begin
+  if(ack_valid && ack_ready)ack_valid<=0;
+  if(armed && !expired)age<=age+1'b1;
+  if(accept)begin
+   ack_valid<=1;ack_seq<=frame_seq;
+   // 默认回复当前配置；成功的运动/模式命令则回复本拍将采用的新配置。
+   ack_data<={4'b0,motor_cmd,4'b0,mode_cmd,result,command};
+   if(result==0)begin
+    last_command_seq<=frame_seq;
+    case(command)
+     0:begin
+      mode_cmd<=0;motor_cmd<=manual_motor;led_cmd<=manual_motor;
+      speed_l<=manual_left;speed_r<=manual_right;
+      armed<=(manual_motor!=0);age<=0;manual_timeout<=0;
+      ack_data<={4'b0,manual_motor,8'b0,8'b0,command};
+     end
+     19:begin
+      mode_cmd<=data1[3:0];motor_cmd<=0;led_cmd<=0;speed_l<=2040;speed_r<=2040;
+      armed<=0;age<=0;manual_timeout<=0;
+      ack_data<={8'b0,data1,8'b0,command};
+     end
+     5:head_led<=(data1==0);
+     default:begin end
+    endcase
+   end else if(frame_type==8'h10 && frame_length==3 && (command==0 || command==19))begin
+    // 原协议错误运动参数会停车，本版继续保留这一安全行为，同时明确回复拒绝。
+    mode_cmd<=0;motor_cmd<=0;led_cmd<=0;speed_l<=0;speed_r<=0;armed<=0;
+    ack_data<={16'b0,result,command};
+   end
+  end
+  // 放在命令处理之后，确保同拍灯光/错误包/回复阻塞不能覆盖到期停车。
+  // 同拍合法运动心跳或合法切模式具有明确优先权，不产生一拍假超时。
+  if(expired && !manual_accept && !mode_accept)begin
+   motor_cmd<=0;led_cmd<=0;speed_l<=0;speed_r<=0;armed<=0;manual_timeout<=1;
+   if(accept)ack_data<={8'b0,4'b0,mode_cmd,result,command};
+  end
+ end
 end
 endmodule

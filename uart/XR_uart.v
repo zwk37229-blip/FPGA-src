@@ -1,159 +1,85 @@
-`timescale 1ns / 1ps
-//-------------------------------
-//school：SUAT
-//writer：zwk
-//Date：2026-09-22 20:58
-//Module Name: XR_uart
-//Description: 串口顶层，例化分频、三路收发与发送控制模块，WiFi口优先
-//Revision：1.1.7
-//Revision change ： wire 注释改为“来自/送往”的直白描述
-//                   v1.1.5----小改动，显式声明 wrsig，补注释、统一缩进
-//                   v1.1.6----小改动，wire 注释标注驱动/使用模块
-//                   v1.1.7----小改动，wire 注释改为直白描述
-//-------------------------------
-module XR_uart(
-	 input				sys_clk
-	,input 				uart_a_rxd
-	,output 			uart_a_txd
-	,input 				uart_b_rxd
-	,output 			uart_b_txd
-	,input 				uart_c_rxd
-	,output 			uart_c_txd
-	,input 				sys_rst_n
-	,output	[7:0]		rx_byte
-	,output	[7:0]		rx_bit_cnt
-	,output				uart_clk_16x
-	,input	[3:0]		send_req
-	,input	[23:0]		uplink_data	
-	,input				init_done
-);
-	 
-	 
-/******************************************************
-   net 
-	以USB-TTL为主调试口，优先解析USB接口指令，其次解析uart0	
-******************************************************/  
-	 
-wire 		[7:0] 		txdata;		//待发送数据（来自ctrl，送往TX/TX0/TX1）
-wire		[7:0]		rxdata_u;	//调试口收到的数据（来自RX）
-wire		[7:0]		rxdata_0;	//WiFi口收到的数据（来自RX0）
-wire		[7:0]		rxdata_1;	//第3路收到的数据（来自RX1，未使用）
-wire		[7:0]		cnt_u;		//调试口接收计数（来自RX）
-wire		[7:0]		cnt_0;		//WiFi口接收计数（来自RX0）
-wire		[7:0]		cnt_1;		//第3路接收计数（来自RX1，未使用）
-wire 					rdsig;		//接收有效（送往ctrl）
-wire					rdsig_u;	//调试口接收有效（来自RX）
-wire					rdsig_0;	//WiFi口接收有效（来自RX0）
-wire					rdsig_1;	//第3路接收有效（来自RX1，未使用）
-wire					receive;	//WiFi口正在接收标志（来自RX0）
-wire					wrsig;		//发送请求（来自ctrl，送往TX/TX0/TX1）
+`timescale 1ns/1ps
+// school: SUAT
+// writer: jc
+// Date: 2026-10-07 16:56
+// Module Name: XR_uart
+// Revision: 4.0.0
 
-assign	rx_byte = receive ?	rxdata_0 : rxdata_u;	//WiFi口优先
-assign	rx_bit_cnt = receive ?	cnt_0 : cnt_u;			//WiFi口优先
-assign	rdsig = receive	? rdsig_0 : rdsig_u;	//WiFi口优先
+// 【单时钟单串口】仍为A口、9600/8N1；tick只是使能，不是新的时钟。
+// RX输出已通过CRC的完整消息；TX在完整消息边界选择回复或状态，绝不穿插字节。
+// 状态默认间隔100ms到期后在包边界采样，繁忙时会延后，发送期间字段冻结。
+// 回复优先；若状态已到期，最多先发一条回复，
+// 下一条必须让状态先发，避免持续命令使状态饿死。回复通过ready反压，不静默丢弃。
+// 旧FF三字节上传接口已删除；status_data为28字节，最低8位是第0字节。
+module XR_uart #(
+ parameter integer P_TICK_CLKS=326,
+ parameter integer P_FRAME_TIMEOUT_CLKS=1000000,
+ parameter integer P_UPLOAD_CLKS=5000000
+)(input sys_clk,input sys_rst_n,input uart_a_rxd,output uart_a_txd,
+ input [223:0] status_data,
+ output [23:0] frame_data,output frame_valid,input frame_ready,
+ output [7:0] frame_type,frame_length,frame_seq,
+ input [31:0] ack_data,input [7:0] ack_seq,input ack_valid,output ack_ready,
+ output [31:0] crc_error_count,format_error_count,timeout_count,overflow_count
+);
+reg [31:0] tick_count;
+wire tick=(tick_count==P_TICK_CLKS-1);
+always @(posedge sys_clk or negedge sys_rst_n)
+ if(!sys_rst_n)tick_count<=0;else if(tick)tick_count<=0;else tick_count<=tick_count+1'b1;
+wire [7:0] byte_a;wire valid_a,error_a,have_a;
+XR_uart_rx_core u_rx_a(.clk(sys_clk),.rst_n(sys_rst_n),.tick(tick),.rx(uart_a_rxd),
+ .data(byte_a),.valid(valid_a),.error(error_a),.busy());
+assign frame_valid=sys_rst_n && have_a;
+XR_uart_frame_queue #(.P_TIMEOUT_CLKS(P_FRAME_TIMEOUT_CLKS)) u_frames_a(
+ .clk(sys_clk),.rst_n(sys_rst_n),.data(byte_a),.valid(valid_a),.error(error_a),
+ .pop(frame_valid && frame_ready),.available(have_a),.frame(frame_data),
+ .frame_type(frame_type),.frame_length(frame_length),.frame_seq(frame_seq),
+ .timeout_count(timeout_count),.overflow_count(overflow_count),
+ .crc_error_count(crc_error_count),.format_error_count(format_error_count));
 
-/******************************************************
-INSTANCE ./uart/XR_uart_clkdiv.v	 分频模块
-******************************************************/  
-XR_uart_clkdiv 	XR_uart_clkdiv_inst 
-(
-	.clk_sys				(sys_clk				),
-	.rst_n					(sys_rst_n					),
-	.clkout					(uart_clk_16x				)
-);
+// CRC16/CCITT-FALSE：初值FFFF、多项式1021、不反射、不异或输出。
+// 每个字节从最高位开始参与运算；函数不保存状态，调用者保存返回值。
+function [15:0] crc_byte;
+ input [15:0] c;input [7:0] b;integer j;reg [15:0] v;
+ begin v=c^{b,8'h00};for(j=0;j<8;j=j+1)
+  v=v[15]?(v<<1)^16'h1021:(v<<1);
+  crc_byte=v;
+ end
+endfunction
 
-/******************************************************
-INSTANCE ./uart/XR_uart_RX.v	接收端（调试口）
-******************************************************/   
-XR_uart_RX 	XR_uart_RX_inst 
-(
-	.clk					(uart_clk_16x				),				
-	.rx						(uart_a_rxd						),
-	.rst_n					(sys_rst_n					),
-	.rxdata					(rxdata_u				),
-	.rdsig					(rdsig_u				),
-	.cnt					(cnt_u					)		
-);
-
-/******************************************************
-INSTANCE ./uart/XR_uart_TX.v	发送端（调试口）
-******************************************************/ 
-XR_uart_TX 	XR_uart_TX_inst 
-(
-	.clk					(uart_clk_16x				),			
-	.rst_n					(sys_rst_n					),   //新增：给TX提供低复位
-	.txdata					(txdata					),
-	.wrsig					(wrsig					),
-	.tx						(uart_a_txd						)
-);
- 
-/******************************************************
-INSTANCE ./uart/XR_uart_RX0.v	接收端（WiFi口）
-	初始化完成后才接收，输出 receive 供仲裁
-******************************************************/   
-XR_uart_RX0 XR_uart_RX0_inst 
-(
-	.clk					(uart_clk_16x				),				
-	.rx						(uart_b_rxd					),
-	.rst_n					(sys_rst_n					),
-	.rxdata					(rxdata_0				),
-	.rdsig					(rdsig_0				),
-	.cnt					(cnt_0					),
-	.init_flag				(init_done				),
-	.receive				(receive				)
- );
- 
-/******************************************************
-INSTANCE ./uart/XR_uart_TX0.v	发送端（WiFi口）
-	由 send_req[0] 门控
-******************************************************/ 
-XR_uart_TX0 XR_uart_TX0_inst 
-(
-	.clk					(uart_clk_16x				),			
-	.rst_n					(sys_rst_n					),   //新增：给TX0提供低复位
-	.txdata					(txdata					),
-	.wrsig					(wrsig					),
-	.tx						(uart_b_txd					),
-	.send_flag				(send_req				)
-);
-
-/******************************************************
-INSTANCE ./uart/XR_uart_RX1.v	接收端（第3路，输出未使用）
-******************************************************/   
-XR_uart_RX1 XR_uart_RX1_inst 
-(
-	.clk					(uart_clk_16x				),				
-	.rx						(uart_c_rxd					),
-	.rst_n					(sys_rst_n					),
-	.rxdata					(rxdata_1				),
-	.rdsig					(rdsig_1				),
-	.cnt					(cnt_1					)
-);
-  
-/******************************************************
-INSTANCE ./uart/XR_uart_TX1.v	发送端（第3路，输出未使用）
-******************************************************/ 
-XR_uart_TX1 XR_uart_TX1_inst 
-(
-	.clk					(uart_clk_16x				),			
-	.rst_n					(sys_rst_n					),   //新增：给TX1提供低复位
-	.txdata					(txdata					),
-	.wrsig					(wrsig					),
-	.tx						(uart_c_txd					)
-);
- 
-/******************************************************
-INSTANCE ./uart/XR_uart_ctrl.v	发送控制
-	周期性把 uplink_data 打包上传
-******************************************************/  
-XR_uart_ctrl XR_uart_ctrl_inst 
-(
-	.clk        			(uart_clk_16x				),                           
-	.rst_n      			(sys_rst_n					),   //新增：给ctrl提供低复位
-	.rdsig     				(rdsig					),              
-	.wrsig  				(wrsig					),              
-	.dataout   				(txdata					),
-	.send_data				(uplink_data				)
-);
- 
+// CRC随正文每次发送握手累计一个字节，避免整包组合CRC产生长时序路径。
+// 最后一个正文进入TX后至少还有一个字节时间，更新的CRC供后续两个校验字节使用。
+reg [31:0] upload_count;reg uploading,last_was_ack;
+reg [7:0] tx_index,tx_length,status_seq;
+reg [255:0] snapshot;reg [15:0] tx_crc;
+wire ready_a;
+wire due=upload_count>=P_UPLOAD_CLKS-1;
+assign ack_ready=sys_rst_n && !uploading && ready_a && (!due || !last_was_ack);
+wire [255:0] status_body={status_data,status_seq,8'd28,8'h20,8'h01};
+wire [255:0] ack_body={192'b0,ack_data,ack_seq,8'd4,8'h80,8'h01};
+wire send_byte=uploading && ready_a;
+wire [7:0] tx_byte=(tx_index==0)?8'haa:((tx_index==1)?8'h55:
+ (tx_index<tx_length+6)?snapshot[(tx_index-2)*8+:8]:
+ ((tx_index==tx_length+6)?tx_crc[7:0]:tx_crc[15:8]));
+XR_uart_tx_core u_tx_a(.clk(sys_clk),.rst_n(sys_rst_n),.tick(tick),
+ .data(tx_byte),.valid(send_byte),.ready(ready_a),.tx(uart_a_txd),.busy());
+always @(posedge sys_clk or negedge sys_rst_n)begin
+ if(!sys_rst_n)begin
+  upload_count<=0;uploading<=0;last_was_ack<=0;tx_index<=0;
+  tx_length<=0;status_seq<=0;snapshot<=0;tx_crc<=0;
+ end else begin
+  if(!due)upload_count<=upload_count+1'b1;
+  if(ack_valid && ack_ready)begin
+   snapshot<=ack_body;tx_crc<=16'hffff;
+   tx_length<=4;tx_index<=0;uploading<=1;last_was_ack<=1;
+  end else if(!uploading && ready_a && due)begin
+   snapshot<=status_body;tx_crc<=16'hffff;
+   tx_length<=28;tx_index<=0;uploading<=1;upload_count<=0;
+   status_seq<=status_seq+1'b1;last_was_ack<=0;
+  end else if(send_byte)begin
+   if(tx_index>=2 && tx_index<tx_length+6)tx_crc<=crc_byte(tx_crc,tx_byte);
+   if(tx_index==tx_length+7)uploading<=0;else tx_index<=tx_index+1'b1;
+  end
+ end
+end
 endmodule
