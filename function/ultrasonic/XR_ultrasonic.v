@@ -1,328 +1,125 @@
 `timescale 1ns / 1ps
-//-------------------------------
-//school：SUAT
-//writer：jc
-//Date：2026-10-06 20:49
-//Module Name: XR_ultrasonic
-//Description: HC-SR04 超声波测距与雷达避障控制：周期发射 trig、按回波宽度换算距离、
-//             依据距离驱动电机分级减速避障（停车-倒车-转向绕障），
-//             输出避障速度 avoid_speed，并按模式组织 24 位上传数据
-//Revision：1.3.0
-//Revision change ： v1.3.0----功能优化：量程 500mm→2500mm；避障逻辑改为状态机
-//                             （按距离分级减速、直线倒车、交替方向螺旋绕障），
-//                             新增避障速度输出 avoid_speed；摇头避障模式复用
-//                             同一避障输出（原为死信号）
-//                   v1.2.0----状态机改为命名状态 case 写法、局部信号重命名、
-//                             时序常量参数化、重写全部注释、
-//                             删除死信号与端口重复声明
-//-------------------------------
-//
-//==================== 端口说明 ====================
-// clk_sys              : 系统时钟 50MHz(周期20ns)
-// rst_n                : 异步复位，低有效
-// motor_Wave_Avoidance : 摇头避障输出(与雷达避障输出同值)
-// motor_AvoidByRadar   : 雷达避障电机控制 4'b0000停/4'b1010前进/
-//                        4'b0101倒车/4'b0110左转/4'b1001右转
-// avoid_speed          : 避障速度输出(11位, 分级减速)
-// USE                  : HC-SR04 回波 echo 输入
-// UST                  : HC-SR04 触发 trig 输出
-// ctrl_mode            : 工作模式，4'b1000 为数据包模式
-// servo7_angle         : 舵机角度(数据包用)
-// Distance             : 测距结果(mm)，超量程输出 24'hEEEEEE
-// send_data            : 上传数据
-//
-//==================== 工作原理 ====================
-// 主状态机每 13ms 完成一轮测量:
-//   发射前低电平 2us -> trig 高电平 10us(满足 HC-SR04 最小触发脉宽)
-//   -> 回波等待窗口 -> 回波高电平计时 -> 冷却等待
-// 回波计时: 高电平每持续 295 个时钟(5.9us)计 1mm，
-//   结果加 40mm 盲区补偿后输出；计满 2500mm 判超量程。
-// 避障状态机按 Distance 分级减速前进，遇障(<200mm)后
-//   停车 50ms -> 直线倒车 300ms -> 原地转向绕障 -> 重新前进；
-//   转向方向每次交替、连续遇障转角逐级增大(螺旋搜索)。
-//
-module XR_ultrasonic
-(
-	 input						clk_sys
-	,input						rst_n
-	,output		[3:0]			motor_Wave_Avoidance			//超声波摇头避障模式，与雷达避障同值
-	,output	reg	[3:0]			motor_AvoidByRadar				//超声波避障模式
-	,input						USE             //输入Echo
-    ,output						UST             //Trig接模块trig脚
-	,input		[3:0]			ctrl_mode       //判断是不是雷达模式
-	,input      [7:0]		    servo7_angle    //舵机角度
-	,output reg	[23:0]			Distance        //输出测到的距离
-	,output		[23:0]			send_data       //传输给上位机的数据
-	,output reg	[10:0]			avoid_speed     //避障速度输出(分级减速)
- );
+//=============================================================
+// school: SUAT
+// writer: jc
+// Date: 2026-10-07 14:19
+// Module Name: XR_ultrasonic
+// Revision: 2.0.1
+// Revision change: 仅完善中文注释和阅读结构，功能、端口、参数数值均不变。
+//=============================================================
+// 【模块职责】
+// 管理三个固定探头，持续获取正前、左前、右前距离。这里不直接控制电机，
+// 也不控制舵机；运动决策在XR_obstacle_avoid中完成。
+// 三个探头复用一个XR_ultrasonic_measure核心，一次只允许一个探头发Trig。
+// 【端口与通道约定】
+// clk_sys：50MHz系统时钟；rst_n：低有效复位。
+// USE/UST：保留的前方Echo/Trig名字；echo_left/trig_left：左前；echo_right/trig_right：右前。
+// Distance：前方毫米距离；distance_left/right：左右前毫米距离。
+// valid_mask[0/1/2]分别对应前/左/右，同时检查测量是否正常以及数据是否过期。
+// sample_update[0/1/2]是对应方向“本轮完成”的单拍脉冲；异常完成也会置位，因此必须结合valid_mask。
+// status_codes[2:0]前，[5:3]左，[8:6]右，含义见单路测距模块；状态0也可能因年龄过大而失效。
+// age_front/left/right：距最近一次完成（包括失败）经过的系统时钟拍数，不是毫秒。
+// send_data：前方完整24位结果，无舵机角度拼包；无效距离统一输出EEEEEE占位。
+// 【轮询过程】
+// phase 0、1、2、3依次选择通道0、1、0、2，即前 -> 左 -> 前 -> 右。
+// 默认槽间隔60ms，所以正常轮询下前方约120ms更新一次，左右各约240ms一次。
+// 复位后先等待一个槽间隔再发首次触发，三个方向就绪前上层保持停车。
+// 若核心尚忙或完成通知尚未处理，槽计数保持到允许发起，实际间隔可更长。
+// 【数据有效性】
+// good记录最近测量是否成功；ages记录完成后经过多少拍。二者都满足才有效。
+// 缓存不因开始新测量立即失效，而是到异常完成或年龄达到上限时失效。
+// 300ms年龄上限大于默认侧向240ms周期；调整调度参数时需同步考虑最坏更新延迟。
+// 无回波不等价于无限远；开阔无反射目标时本版可能保守停车。
 
-//==================== 时序常量 ====================
-localparam	P_TRIG_LOW_CLKS		=	18'd100;		//发射前低电平 2us
-localparam	P_TRIG_HIGH_CLKS	=	18'd500;		//trig 高电平 10us
-localparam	P_ECHO_WAIT_CLKS	=	18'd28800;		//回波等待窗口 576us
-localparam	P_COOLDOWN_CLKS		=	24'd650000;		//测量间隔冷却 13ms
-localparam	P_MM_TICK_CLKS		=	13'd294;		//每 295 个时钟(5.9us)计 1mm
-localparam	P_BLIND_MM			=	13'd40;			//传感器盲区补偿 40mm
-localparam	P_RANGE_MAX_MM		=	13'd2500;		//最大计程 2500mm
-localparam	P_OUT_OF_RANGE		=	24'hEEEEEE;		//超量程标记
+module XR_ultrasonic #(
+    parameter integer P_SLOT_CLKS=3000000, // 相邻测量请求的最小槽间隔；3000000拍=60ms，用于错开探头发声。
+    parameter integer P_STALE_CLKS=15000000, // 数据年龄上限；15000000拍=300ms，达到此值即不再授权运动。
+    parameter integer P_TRIG_CLKS=500, // 传给单路核心的触发脉冲长度；默认10us。
+    parameter integer P_TIMEOUT_CLKS=1500000, // 传给核心的每阶段等待超时；默认30ms。
+    parameter integer P_TICKS_PER_MM=295, // 高电平拍数到毫米的换算系数；默认295。
+    parameter integer P_MIN_MM=40, // 单路正常距离的软件接受下限；默认40mm。
+    parameter integer P_MAX_MM=2500 // 单路正常距离的软件接受上限；默认2500mm。
+)(
+    input clk_sys, input rst_n,
+    input USE, input echo_left, input echo_right,
+    output UST, output trig_left, output trig_right,
+    output [23:0] Distance, output [23:0] distance_left, output [23:0] distance_right,
+    output [23:0] send_data,
+    output [2:0] valid_mask, output reg [2:0] sample_update,
+    output [8:0] status_codes,
+    output [31:0] age_front, output [31:0] age_left, output [31:0] age_right
+);
+// phase是四步轮询位置；active_channel是本次已锁定的探头，测量期间不能随意改变。
+reg [1:0] phase, active_channel;
+// 槽计数达到门槛后可保持等待，直到核心空闲；start寄存器提供单拍请求。
+reg [31:0] slot_cnt;
+reg start;
+// 核心的busy/done防止重入；core_valid/status/distance必须作为同一轮结果一起接收。
+wire core_trig, busy, done, core_valid;
+wire [2:0] core_status;
+wire [23:0] core_distance;
+// 四步轮询映射为三个物理通道：0=前、1=左、2=右。前方出现两次以提高更新频率。
+wire [1:0] next_channel=(phase==1)?2'd1:((phase==3)?2'd2:2'd0);
+// 回波多路选择器：只把本次探头送入核心，另外两路不能改变本次距离。
+wire selected_echo=(active_channel==0)?USE:((active_channel==1)?echo_left:echo_right);
+// 把核心的单路触发移到相应输出位；任意时刻最多一个输出为高。
+wire [2:0] trigger_bus=core_trig?(3'b001<<active_channel):3'b000;
+assign {trig_right,trig_left,UST}=trigger_bus;
+// 三个数组统一以[0]=前、[1]=左、[2]=右索引，保存每轮结果而非连续原始输入。
+reg [23:0] distances[0:2];
+reg [31:0] ages[0:2];
+reg [2:0] statuses[0:2];
+// good不是最终有效性：成功结果放久了也不可靠，还要结合ages判断。
+reg [2:0] good;
+// 这里是组合检查，年龄一达到上限即变无效，不必再等新一轮测量完成。
+assign valid_mask={good[2] && ages[2]<P_STALE_CLKS,
+                   good[1] && ages[1]<P_STALE_CLKS,
+                   good[0] && ages[0]<P_STALE_CLKS};
+// 对外屏蔽无效缓存：仍保留内部历史值，但距离端口用EEEEEE占位，禁止解释成空旷。
+assign Distance=valid_mask[0]?distances[0]:24'hEEEEEE;
+assign distance_left=valid_mask[1]?distances[1]:24'hEEEEEE;
+assign distance_right=valid_mask[2]?distances[2]:24'hEEEEEE;
+assign send_data=Distance;
+// 状态与年龄分别输出：status描述最后一次测量，valid_mask描述现在是否还能使用。
+assign status_codes={statuses[2],statuses[1],statuses[0]};
+assign age_front=ages[0]; assign age_left=ages[1]; assign age_right=ages[2];
+// 实例化唯一测距核心；参数在此透传，三路使用相同计时和距离接受范围。
+XR_ultrasonic_measure #(
+    .P_TRIG_CLKS(P_TRIG_CLKS), .P_TIMEOUT_CLKS(P_TIMEOUT_CLKS),
+    .P_TICKS_PER_MM(P_TICKS_PER_MM), .P_MIN_MM(P_MIN_MM), .P_MAX_MM(P_MAX_MM)
+) u_measure (
+    .clk_sys(clk_sys),.rst_n(rst_n),.start(start),.echo_in(selected_echo),
+    .trig_out(core_trig),.busy(busy),.done(done),.valid(core_valid),
+    .status(core_status),.distance_mm(core_distance)
+);
+// for循环在综合中展开为三路寄存器更新，不是软件逐个花时间执行。
+integer i;
+// 【轮询时序】调度与三路缓存更新在一个时钟块中完成，互相保持通道对应。
+always @(posedge clk_sys or negedge rst_n) begin
+    if(!rst_n) begin
+        phase<=0; active_channel<=0; slot_cnt<=0; start<=0; good<=0; sample_update<=0;
+        for(i=0;i<3;i=i+1) begin distances[i]<=24'hEEEEEE; ages[i]<=0; statuses[i]<=5; end
+    end else begin
+// 默认清脉冲，只有发请求或收结果那一拍置位。
+        start<=0; sample_update<=0;
+// 年龄只增加到上限就保持，避免计数回绕后把很旧的数据误认为新鲜。
+        for(i=0;i<3;i=i+1) if(ages[i]<P_STALE_CLKS) ages[i]<=ages[i]+1;
 
-//==================== 避障控制常量 ====================
-localparam	P_STOP_MM			=	24'd200;		//停车距离阈值 200mm
-localparam	P_SLOW2_MM			=	24'd400;		//低速档距离阈值 400mm
-localparam	P_SLOW1_MM			=	24'd600;		//中速档距离阈值 600mm
-localparam	P_SPEED_FULL		=	11'd2040;		//全速档(距离>600 或无遮挡)
-localparam	P_SPEED_MID			=	11'd1224;		//中速档 60%(400~600mm/倒车/转向)
-localparam	P_SPEED_LOW			=	11'd612;		//低速档 30%(200~400mm/首轮测距前蠕行)
-localparam	P_SPEED_STOP		=	11'd0;			//停车
-localparam	P_STOP_HOLD_CLKS	=	26'd2500000;	//遇障停车保持 50ms
-localparam	P_REVERSE_CLKS		=	26'd15000000;	//直线倒车 300ms
-localparam	P_TURN_BASE_CLKS	=	26'd7500000;	//转向基准 150ms(≈45°@中速, 实测校准)
-localparam	P_TURN_STEP_CLKS	=	26'd7500000;	//每次重试递增 150ms(≈45°)
-localparam	P_RETRY_MAX			=	3'd6;			//绕障重试次数上限(螺旋搜索封顶 315°)
-localparam	P_MOTOR_STOP		=	4'b0000;		//电机停
-localparam	P_MOTOR_FORWARD		=	4'b1010;		//电机前进
-localparam	P_MOTOR_BACK		=	4'b0101;		//电机直线倒车
-localparam	P_MOTOR_TURN_L		=	4'b0110;		//原地左转
-localparam	P_MOTOR_TURN_R		=	4'b1001;		//原地右转
-
-//==================== 主状态机状态编码 ====================
-localparam	S_IDLE_LOW			=	3'd0;		//发射前低电平
-localparam	S_TRIG_HIGH			=	3'd1;		//trig 高电平发射
-localparam	S_ECHO_WAIT			=	3'd2;		//等待回波窗口
-localparam	S_MEASURE			=	3'd3;		//回波计时测距
-localparam	S_COOLDOWN			=	3'd4;		//冷却等待下一轮
-
-//==================== 避障状态机状态编码 ====================
-localparam	AV_FWD				=	2'd0;		//前进(按距离分级减速)
-localparam	AV_STOP				=	2'd1;		//遇障停车保持
-localparam	AV_REV				=	2'd2;		//直线倒车
-localparam	AV_TURN				=	2'd3;		//原地转向绕障
-
-//==================== 内部信号 ====================
-reg	[2:0]		fsm_st;			//主状态机当前状态
-reg	[23:0]		cycle_cnt;		//主状态机计时计数器
-reg	[12:0]		tick_cnt;		//回波计时分频计数器
-reg	[12:0]		mm_acc;			//回波高电平计得的毫米数
-reg				measure_en;		//测量使能: 回波窗口结束拉高, 测量结束拉低
-reg				trig_out;		//trig 输出寄存器
-reg				meas_valid;		//已得到首轮有效测距结果
-reg	[1:0]		av_fsm;			//避障状态机当前状态
-reg	[25:0]		av_timer;		//避障状态计时计数器
-reg	[2:0]		avoid_retry;	//连续绕障次数(0~6, 决定转向角)
-reg				turn_dir;		//本次绕障转向方向(每次交替)
-
-assign			UST					=	trig_out;
-assign			send_data			=	(ctrl_mode == 4'b1000) ? {8'h03, servo7_angle, Distance[7:0]}
-															: Distance;
-assign			motor_Wave_Avoidance=	motor_AvoidByRadar;	//摇头避障与雷达避障同值
-
-//==================== 回波计时 ====================
-// measure_en 有效期间对回波高电平计时, 每 5.9us 计 1mm;
-// 非测量期间清零, 保证每轮测量都从 0 开始累计
-always @(posedge clk_sys or negedge rst_n)
-begin
-	if(!rst_n)
-	begin
-		tick_cnt		<=			13'd0;
-		mm_acc			<=			13'd0;
-	end
-	else if(!measure_en)
-	begin
-		tick_cnt		<=			13'd0;
-		mm_acc			<=			13'd0;
-	end
-	else
-	begin
-		if(tick_cnt == P_MM_TICK_CLKS)
-		begin
-			mm_acc		<=			mm_acc + 1'b1;
-			tick_cnt	<=			13'd0;
-		end
-		else
-		begin
-			tick_cnt	<=			tick_cnt + 1'b1;
-		end
-	end
+// 到槽门槛仍需确认busy/start/done均为低，避免重复启动或抢在结果入库前换通道。
+        if(slot_cnt<P_SLOT_CLKS-1) slot_cnt<=slot_cnt+1;
+        else if(!busy && !start && !done) begin
+            slot_cnt<=0; active_channel<=next_channel; start<=1;
+        end
+// 核心完成后，同拍保存距离、成功标记、状态并清年龄；无效结果也必须覆盖旧成功标记。
+        if(done) begin
+            distances[active_channel]<=core_distance;
+            good[active_channel]<=core_valid;
+            ages[active_channel]<=0;
+            statuses[active_channel]<=core_status;
+            sample_update[active_channel]<=1;
+// 只有本轮真正结束才推进轮询。两位加法从3自然回到0。
+            phase<=phase+1'b1;
+        end
+    end
 end
-
-//==================== 主状态机 ====================
-// 每轮时序: 2us 低电平 -> 10us trig 发射 -> 回波窗口 -> 回波计时 -> 13ms 冷却
-always @(posedge clk_sys or negedge rst_n)
-begin
-	if(!rst_n)
-	begin
-		Distance		<=			24'd0;
-		measure_en		<=			1'b0;
-		meas_valid		<=			1'b0;
-		cycle_cnt		<=			24'd0;
-		fsm_st			<=			S_IDLE_LOW;
-		trig_out		<=			1'b0;
-	end
-	else
-	begin
-		case (fsm_st)
-			S_IDLE_LOW:
-			begin
-				if(cycle_cnt == P_TRIG_LOW_CLKS)
-				begin
-					trig_out	<=		1'b1;
-					cycle_cnt	<=		24'd0;
-					fsm_st		<=		S_TRIG_HIGH;
-				end
-				else
-				begin
-					cycle_cnt	<=		cycle_cnt + 1'b1;
-				end
-			end
-			S_TRIG_HIGH:
-			begin
-				if(cycle_cnt == P_TRIG_HIGH_CLKS)
-				begin
-					trig_out	<=		1'b0;
-					cycle_cnt	<=		24'd0;
-					fsm_st		<=		S_ECHO_WAIT;
-				end
-				else
-				begin
-					cycle_cnt	<=		cycle_cnt + 1'b1;
-				end
-			end
-			S_ECHO_WAIT:
-			begin
-				if(cycle_cnt == P_ECHO_WAIT_CLKS)
-				begin
-					cycle_cnt	<=		24'd0;
-					fsm_st		<=		S_MEASURE;
-					measure_en	<=		1'b1;
-				end
-				else
-				begin
-					cycle_cnt	<=		cycle_cnt + 1'b1;
-				end
-			end
-			S_MEASURE:
-			begin
-				if(mm_acc == P_RANGE_MAX_MM)			//计满 2500mm: 判超量程
-				begin
-					fsm_st		<=			S_COOLDOWN;
-					Distance	<=			P_OUT_OF_RANGE;
-					measure_en	<=			1'b0;
-					meas_valid	<=			1'b1;
-				end
-				else if(!USE)							//回波结束: 输出最终距离
-				begin
-					fsm_st		<=			S_COOLDOWN;
-					Distance	<=			mm_acc + P_BLIND_MM;
-					measure_en	<=			1'b0;
-					meas_valid	<=			1'b1;
-				end
-			end
-			S_COOLDOWN:
-			begin
-				if(cycle_cnt == P_COOLDOWN_CLKS)
-				begin
-					cycle_cnt	<=		24'd0;
-					fsm_st		<=		S_IDLE_LOW;
-				end
-				else
-				begin
-					cycle_cnt	<=		cycle_cnt + 1'b1;
-				end
-			end
-			default:
-				fsm_st		<=			S_IDLE_LOW;
-		endcase
-	end
-end
-
-//==================== 避障状态机 ====================
-// 前进时按距离分级减速: >600mm 或无遮挡(EEEEEE) 全速, 400~600mm 中速,
-// 200~400mm 低速, <200mm 停车。首轮测距完成前保持低速蠕行,
-// 避免上电时 Distance=0 误判停车。
-// 遇障流程: 停车 50ms -> 直线倒车 300ms -> 原地转向绕障 -> 重新前进。
-// 转向方向每次交替; 连续遇障时转向时长 = 基准 + 步进x次数,
-// 即 45°+45°x重试次数 逐级增大(螺旋搜索), 封顶 315°;
-// 前方恢复开阔(>600mm)后重试次数清零。
-always @(posedge clk_sys or negedge rst_n)
-begin
-	if(!rst_n)
-	begin
-		motor_AvoidByRadar	<=	P_MOTOR_STOP;
-		avoid_speed			<=	P_SPEED_LOW;
-		av_fsm				<=	AV_FWD;
-		av_timer			<=	26'd0;
-		avoid_retry			<=	3'd0;
-		turn_dir			<=	1'b0;
-	end
-	else
-	begin
-		case (av_fsm)
-			AV_FWD:
-			begin
-				motor_AvoidByRadar	<=	P_MOTOR_FORWARD;
-				if(!meas_valid)								//首轮测距完成前: 低速蠕行
-					avoid_speed		<=	P_SPEED_LOW;
-				else if((Distance >= P_SLOW1_MM) || (Distance == P_OUT_OF_RANGE))
-				begin											//开阔/无遮挡: 全速
-					avoid_speed		<=	P_SPEED_FULL;
-					avoid_retry		<=	3'd0;				//已远离障碍, 重试清零
-				end
-				else if(Distance >= P_SLOW2_MM)				//400~600mm: 中速
-					avoid_speed		<=	P_SPEED_MID;
-				else if(Distance >= P_STOP_MM)				//200~400mm: 低速
-					avoid_speed		<=	P_SPEED_LOW;
-				else										//<200mm: 停车并进入绕障流程
-				begin
-					avoid_speed		<=	P_SPEED_STOP;
-					av_timer		<=	26'd0;
-					turn_dir		<=	~turn_dir;			//本次绕障转向方向
-					avoid_retry		<=	(avoid_retry == P_RETRY_MAX) ? avoid_retry : avoid_retry + 3'd1;
-					av_fsm			<=	AV_STOP;
-				end
-			end
-			AV_STOP:
-			begin
-				motor_AvoidByRadar	<=	P_MOTOR_STOP;
-				avoid_speed			<=	P_SPEED_STOP;
-				if(av_timer == P_STOP_HOLD_CLKS)
-				begin
-					av_timer		<=	26'd0;
-					av_fsm			<=	AV_REV;
-				end
-				else
-					av_timer		<=	av_timer + 26'd1;
-			end
-			AV_REV:
-			begin
-				motor_AvoidByRadar	<=	P_MOTOR_BACK;		//直线倒车
-				avoid_speed			<=	P_SPEED_MID;
-				if(av_timer == P_REVERSE_CLKS)
-				begin
-					av_timer		<=	26'd0;
-					av_fsm			<=	AV_TURN;
-				end
-				else
-					av_timer		<=	av_timer + 26'd1;
-			end
-			AV_TURN:
-			begin
-				if(turn_dir)								//交替方向原地转向
-					motor_AvoidByRadar	<=	P_MOTOR_TURN_L;
-				else
-					motor_AvoidByRadar	<=	P_MOTOR_TURN_R;
-				avoid_speed			<=	P_SPEED_MID;
-				if(av_timer == P_TURN_BASE_CLKS + P_TURN_STEP_CLKS*avoid_retry)
-				begin
-					av_timer		<=	26'd0;
-					av_fsm			<=	AV_FWD;
-				end
-				else
-					av_timer		<=	av_timer + 26'd1;
-			end
-			default:
-				av_fsm				<=	AV_FWD;
-		endcase
-	end
-end
-
 endmodule

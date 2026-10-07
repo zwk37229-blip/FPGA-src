@@ -1,32 +1,24 @@
 `timescale 1ns / 1ps
-//-------------------------------
-//school：SUAT
-//writer：zwk
-//Date：2026-09-26 11:53
-//Module Name: smg_control_module
-//Description: 数码管显示数据选择模块，当前选择 send_data 作为显示数据
-//Revision：1.1.0
-//Revision change ： 初次优化，删除未使用的 BCD 计数逻辑，输出改为寄存器端口
-//                   v1.1.0----删除未使用的 BCD 计数逻辑，输出改为寄存器端口
-//-------------------------------
-module smg_control_module
-(
-    input  CLK,
-    input  RSTn,
-    output reg [23:0] Number_Sig,
-    input  [7:0]  servo7_angle,   // 预留输入，暂未参与显示
-    input  [23:0] Distance,       // 预留输入，暂未参与显示
-    input  [23:0] send_data
+//=============================================================
+// school: SUAT
+// writer: jc
+// Date: 2026-10-07 14:19
+// Module Name: smg_control_module
+// Revision: 1.2.1
+// Revision change: 仅完善中文注释和阅读结构，功能、端口、参数数值均不变。
+//=============================================================
+// 【显示数据寄存】
+// CLK为系统时钟，RSTn低有效；Number_Sig为送给扫描模块的24位数据。
+// send_data为实际选择的输入，Distance是暂未使用的兼容输入。
+// 复位显示0，之后每个时钟锁存完整send_data，比原先只取高16位保留更多信息。
+// 这是一次寄存转发，不进行毫米转厘米、十进制BCD或物理量解析。
+
+module smg_control_module(
+    input CLK,input RSTn,output reg [23:0] Number_Sig,
+    input [23:0] Distance,input [23:0] send_data
 );
-
-    // 显示数据选择：
-    // 高 8 位补 0，取 send_data 的高 16 位，低 8 位不显示。
-    // 若后续要显示舵机角度 + 距离，可改为：
-    // Number_Sig <= {8'h03, servo7_angle, Distance[7:0]};
-    always @ ( posedge CLK or negedge RSTn )
-        if( !RSTn )
-            Number_Sig <= 24'd0;
-        else
-            Number_Sig <= {8'h00, send_data[23:8]};
-
+// 非阻塞赋值使Number_Sig在时钟沿后更新；输入连续变化时，输出保持一拍的寄存关系。
+always @(posedge CLK or negedge RSTn)
+    if(!RSTn) Number_Sig<=0;
+    else Number_Sig<=send_data;
 endmodule

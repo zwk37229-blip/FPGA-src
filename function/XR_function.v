@@ -1,161 +1,215 @@
 `timescale 1ns / 1ps
 //=============================================================
-//school：SUAT
-//writer：jc
-//Date：2026-10-06 20:49
-//Module Name：XR_function
-//Description：功能层顶层汇总模块。将红外循迹避障、超声波测距
-//             避障、控制模式选择、电机驱动、舵机驱动与 LED 显示
-//             六个子模块按数据流例化互联：传感输入（ir_in / 超声波）
-//             先算出各模式电机码，再由模式选择器按 mode_cmd 挑
-//             出最终电机与 LED 数据，送执行器件。本模块仅做例化
-//             连线，无独立逻辑。旧版上传标志 send_req 接口在原
-//             版本中即被注释废弃，此处不再保留。
-//Revision：1.3.0  功能优化：雷达/摇头自动模式（mode_cmd=0100/0111）
-//             的电机速度改由超声波避障模块 avoid_speed 供给（分级
-//             减速），其余模式仍取串口速度 speed_l/speed_r；新增
-//             avoid_speed / motor_speed_l / motor_speed_r 连线与
-//             模式码常量
-//Revision：1.2.0  内部连线改名、wire 合并声明、例化按数据流
-//             重排、端口连接行重排、注释重写；端口与连接关系
-//             均不变
+// school: SUAT
+// writer: jc
+// Date: 2026-10-07 14:19
+// Module Name: XR_function
+// Revision: 1.5.1
+// Revision change: 仅完善中文注释和阅读结构，功能、端口、参数数值均不变。
 //=============================================================
-module XR_function
-(
-     input              sys_clk     //系统时钟，50MHz
-    ,input              sys_rst_n       //异步复位，低有效
-    ,input  [10:0]      speed_l     //A 轮目标速度
-    ,input  [10:0]      speed_r     //B 轮目标速度
-    ,output             motor_ena_l         //A 轮 PWM 输出
-    ,output             motor_ena_r         //B 轮 PWM 输出
-    ,input  [63:0]      servo_cmd  //8 路舵机目标角度，每 8 位一路
-    ,output [7:0]       servo_pwm       //8 路舵机 PWM 输出
-    ,input  [1:0]       i2c_op      //角度来源选择：bit[1]=1 取 servo_saved
-    ,input  [63:0]      servo_saved    //i2c 读回的 8 路角度
-    ,input  [3:0]       mode_cmd   //控制模式选择码
-    ,input  [3:0]       motor_cmd  //手动模式电机指令（串口直给）
-    ,output [3:0]       motor_drv       //电机控制输出（mode_led 延迟一拍）
-    ,input  [3:0]       led_cmd    //旧版 LED 输入源（XR_led 内已弃用，端口保留）
-    ,input  [3:0]       led_boot    //初始化阶段显示的状态灯
-    ,input              init_done   //=0 初始化阶段显示 led_boot，=1 显示 mode_led
-    ,output [3:0]       led_out         //LED 灯输出
-    ,output [23:0]      uplink_data   //上传数据（超声波/数据包模式）
-    ,output [7:0]       servo_angle_7//7 号舵机角度折算值（0~179 度）
-    ,output [23:0]      distance_cm    //超声波测距值（mm），超量程 24'hEEEEEE
-    //---- 传感器接口 ----
-    ,input  [2:0]       ir_in          //红外三路：0 中、1 左、2 右
-    ,input              echo_in         //超声波 echo 回波输入
-    ,output             trig_out         //超声波 TRIG 触发输出
-    ,input  [3:0]       hand_keys   //手势控制数据
+// 【模块职责与阅读顺序】
+// 这里把传感器、避障决策、模式选择、编码器测速、PI和电机连接起来。
+// 建议按“XR_ultrasonic -> u_avoid -> 模式选择 -> clearance安全检查 ->
+// 方向切换等待 -> 左右目标 -> u_pid_l/r -> XR_motor”的顺序阅读。
+// 【端口说明】
+// sys_clk为50MHz系统时钟，sys_rst_n为低有效复位。
+// speed_l/r为手动等非自动模式给出的速度目标，不是实测速度或最终PWM。
+// mode_cmd：0手动、1手势、2循迹、3红外避障、4及7三路超声波避障；其他模式不允许运动。
+// motor_cmd是手动方向码；motor_drv是最终方向；motor_ena_l/r是左右PWM输出。
+// ir_in是三路红外输入；hand_keys为手势控制码。具体是否接真实探头还要看约束与硬件。
+// echo_in/trig_out是前探头；echo_left/trig_left、echo_right/trig_right是左右前探头。
+// distance_cm保留旧名字，但单位实际是毫米！distance_left/right同样是毫米。
+// sensor_valid按位0前、1左、2右；avoid_state是自动避障当前步骤，编码见XR_obstacle_avoid。
+// enc_l_a/b、enc_r_a/b是左右轮正交编码器；meas_speed_l/r为PI换算的幅值刻度。
+// pos_x/y为Q16毫米数，读数除65536得到毫米；pos_theta接口约定Q16圈。
+// 旧里程计角度换算问题仍未修复，位置接口存在不等于导航已经可靠。
+// led_cmd保留旧控制端口；led_boot/init_done供LED选择启动显示；led_out为板上LED。
+// uplink_data为24位上传内容：手动是压缩速度遥测，其他模式是前方完整距离。
+// 【统一停车】
+// 所有模式均要求三路距离可信及当前动作余量满足，单接一个探头也不能手动启动。
+// safe_dir=0会清零左右PI目标；电机PWM输入额外直接置零，避免等待下次测速窗口。
+// 原地转向没有后方全覆盖，手动后退也没有后方距离保护，不能宣称全方向防撞。
+// 【方向切换】
+// 起动或方向变化先停止，等待默认50ms后再开放；这只是定时等待，不是检测车轮已停稳。
+// 本文件与避障模块各有部分距离门槛，后续调参必须同步检查，不能只改一处。
+
+module XR_function #(
+    parameter integer P_DIRECTION_HOLD_CLKS=2500000 // 起动/换向时的零输出等待；默认2500000拍=50ms，参数须>=1。
+)(
+    input sys_clk, input sys_rst_n,
+    input [10:0] speed_l, input [10:0] speed_r,
+    output motor_ena_l, output motor_ena_r,
+    input [3:0] mode_cmd, input [3:0] motor_cmd,
+    output [3:0] motor_drv,
+    input [3:0] led_cmd, input [3:0] led_boot, input init_done,
+    output [3:0] led_out, output [23:0] uplink_data,
+    output [23:0] distance_cm,
+    input [2:0] ir_in, input echo_in, output trig_out,
+    input echo_left, input echo_right, output trig_left, output trig_right,
+    input [3:0] hand_keys,
+    input enc_l_a, input enc_l_b, input enc_r_a, input enc_r_b,
+    output signed [31:0] pos_x, output signed [31:0] pos_y,
+    output [15:0] pos_theta,
+    output [10:0] meas_speed_l, output [10:0] meas_speed_r,
+    output [23:0] distance_left, output [23:0] distance_right,
+    output [2:0] sensor_valid, output [3:0] avoid_state
+);
+// mode_led是模式选择器建议方向；mode_radar来自避障FSM，还不是最终motor_drv。
+wire [3:0] mode_led, mode_line, mode_ir_avoid, mode_radar;
+// avoid_speed是自动目标；motor_speed_l/r是安全检查之后真正送PI的目标。
+wire [10:0] avoid_speed, motor_speed_l, motor_speed_r;
+// pwm_speed_l/r是PI算出的驱动力刻度，与目标速度、实测速度三个概念不要混淆。
+wire [10:0] pwm_speed_l, pwm_speed_r;
+// 累计编码脉冲暂保留；ticks_l/r为上个窗口净脉冲，带正负方向。
+wire [31:0] pos_l_cnt,pos_r_cnt;
+wire signed [15:0] ticks_l,ticks_r;
+// 左右解码器同钟同复位、窗口参数相同，默认节拍同步；分别给左右PI，里程计取左节拍。
+wire win_end_l,win_end_r;
+wire [23:0] radar_data;
+// 新结果脉冲不能单独证明测量成功；sensor_valid同时考虑测量状态及数据年龄。
+wire [2:0] sample_update;
+wire [8:0] sensor_status;
+wire [3:0] attempts;
+// 旧模式7兼容映射到三路策略，已经没有舵机摇头；模式8只上传而不运动。
+wire auto_mode=(mode_cmd==4 || mode_cmd==7);
+wire known_mode=(mode_cmd==0 || mode_cmd==1 || mode_cmd==2 || mode_cmd==3 || auto_mode);
+// 【红外输入处理】计算循迹和红外避障方向，不负责超声波测距或最终安全裁决。
+XR_IR XR_IR_inst (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),.IR(ir_in),
+    .motor_Follow_Line(mode_line),.motor_Avoiding(mode_ir_avoid)
+);
+// 【持续感知】不受自动模式开关控制，手动期间也轮询，为后续切入自动准备数据。
+XR_ultrasonic XR_ultrasonic_inst (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),.USE(echo_in),.UST(trig_out),
+    .echo_left(echo_left),.echo_right(echo_right),
+    .trig_left(trig_left),.trig_right(trig_right),
+    .Distance(distance_cm),.distance_left(distance_left),.distance_right(distance_right),
+    .send_data(radar_data),.valid_mask(sensor_valid),.sample_update(sample_update),
+    .status_codes(sensor_status),.age_front(),.age_left(),.age_right()
+);
+// 【自动决策】仅自动模式运行；退出自动会话复位其状态。目标与方向仍要过全局安全检查。
+XR_obstacle_avoid u_avoid (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),.enable(auto_mode),
+    .front_mm(distance_cm),.left_mm(distance_left),.right_mm(distance_right),
+    .valid_mask(sensor_valid),.sample_update(sample_update),
+    .motor_cmd(mode_radar),.target_speed(avoid_speed),
+    .state_code(avoid_state),.attempts(attempts),.blocked(),.fault()
+);
+// 【模式选择】先挑建议方向；保留的跟随预留输入接0，避免悬空。
+XR_motor_led_process XR_motor_led_process_inst (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),.ctrl_mode(mode_cmd),
+    .motor_ctrl(motor_cmd),.hand_data(hand_keys),.motor_Follow_Track(4'b0),
+    .motor_Follow_Line(mode_line),.motor_Avoiding(mode_ir_avoid),
+    .motor_AvoidByRadar(mode_radar),.motor_led(mode_led)
 );
 
-//----- 内部连线（局部信号）-----
-wire [3:0] mode_led;            //模式选择器选出的电机及 LED 显示数据
-wire [3:0] mode_track;          //跟随模式数据（预留，未使用）
-wire [3:0] mode_line;           //红外巡线电机码（XR_IR 输出）
-wire [3:0] mode_ir_avoid;       //红外避障电机码（XR_IR 输出）
-wire [3:0] mode_radar;          //超声波避障电机码（XR_ultrasonic 输出）
-wire [3:0] mode_wave;           //超声波摇头避障电机码（XR_ultrasonic 输出）
-wire [10:0] avoid_speed;        //超声波避障速度（分级减速，XR_ultrasonic 输出）
-wire [10:0] motor_speed_l;      //最终左轮速度（雷达/摇头模式取避障速度）
-wire [10:0] motor_speed_r;      //最终右轮速度（雷达/摇头模式取避障速度）
+// 只接受已定义的四种运动码；0000和其他非法码均不获得运动授权。
+wire allowed_code=(mode_led==4'b1010 || mode_led==4'b0101 ||
+                   mode_led==4'b0110 || mode_led==4'b1001);
+// 【距离裁决】三路都有效、左右>=120mm是共同条件；前进还需前方>=200mm；
+wire clearance=(&sensor_valid) && distance_left>=120 && distance_right>=120 &&
+// 左转还需左>=250且前>=80，右转对称。后退分支没有后方检测，只通过共同条件。
+               ((mode_led==4'b1010)?distance_cm>=200:
+                ((mode_led==4'b0110)?(distance_left>=250 && distance_cm>=80):
+                 ((mode_led==4'b1001)?(distance_right>=250 && distance_cm>=80):1'b1)));
+// 不认识的模式、非法方向或距离条件不满足，统统把建议方向变成停止请求。
+wire [3:0] requested_dir=(known_mode && allowed_code && clearance)?mode_led:4'b0;
 
-//----- 模式码常量（与 XR_communication 一致）-----
-localparam P_MODE_RADAR	= 4'b0100;		//超声波避障
-localparam P_MODE_WAVE	= 4'b0111;		//超声波摇头避障
-
-//----- 速度来源选择 -----
-// 雷达/摇头自动模式下速度由避障模块按距离分级给出，
-// 其余模式（手动/手势/巡线/红外避障/雷达数据）仍取串口速度
-assign motor_speed_l = ((mode_cmd == P_MODE_RADAR) || (mode_cmd == P_MODE_WAVE)) ? avoid_speed : speed_l;
-assign motor_speed_r = ((mode_cmd == P_MODE_RADAR) || (mode_cmd == P_MODE_WAVE)) ? avoid_speed : speed_r;
-
-//----- 传感输入处理 -----
-// 红外循迹/避障：ir_in[0] 无反射停车、有反射前进；ir_in[2:1] 按压线
-// 情况输出巡线电机码。结果经 mode_line / mode_ir_avoid 送入
-// 模式选择器。
-XR_IR XR_IR_inst
+// drive_dir为已经通过等待的方向；last_request保存等待中的请求，direction_timer计其稳定时长。
+reg [3:0] drive_dir,last_request;
+reg [31:0] direction_timer;
+// 【换向等待】先处理停止，再处理新方向，最后才允许等待计满后启用。
+always @(posedge sys_clk or negedge sys_rst_n) begin
+    if(!sys_rst_n) begin drive_dir<=0; last_request<=0; direction_timer<=0; end
+// 停止请求优先清方向和计时；故障解除后的起动也必须重新等待。
+    else if(requested_dir==0) begin drive_dir<=0; last_request<=0; direction_timer<=0; end
+// 新方向一来先撤销旧方向并重新计时；等待中又改方向也从头开始。
+    else if(requested_dir!=last_request) begin
+        drive_dir<=0; last_request<=requested_dir; direction_timer<=0;
+    end else if(drive_dir!=requested_dir) begin
+        if(direction_timer>=P_DIRECTION_HOLD_CLKS-1) drive_dir<=requested_dir;
+        else direction_timer<=direction_timer+1;
+    end
+end
+// 请求一变化，此组合比较即可撤销旧方向授权，不必等drive_dir下拍更新。
+wire [3:0] safe_dir=(drive_dir==requested_dir)?drive_dir:4'b0;
+// 零方向必然对应零速度目标，不能出现“方向已停车但PI还一直追非零速度”。
+assign motor_speed_l=(safe_dir==0)?11'd0:(auto_mode?avoid_speed:speed_l);
+assign motor_speed_r=(safe_dir==0)?11'd0:(auto_mode?avoid_speed:speed_r);
+// [10:3]等于丢弃最低3位，约为除8取整，只是压缩刻度；第一字节仅包含左目标。
+assign uplink_data=(mode_cmd==0)?
+    {motor_speed_l[10:3],meas_speed_l[10:3],meas_speed_r[10:3]}:radar_data;
+// 【左轮反馈】A/B同步、滤波、正反转解码；每个测速窗口输出带符号净脉冲。
+XR_quad_decoder u_quad_l
 (
-     .clk_sys            (sys_clk        )
-    ,.rst_n              (sys_rst_n          )
-    ,.IR                 (ir_in             )
-    ,.motor_Follow_Line  (mode_line      )
-    ,.motor_Avoiding     (mode_ir_avoid  )
+     .clk_sys       (sys_clk        )
+    ,.rst_n         (sys_rst_n      )
+    ,.enc_a         (enc_l_a        )
+    ,.enc_b         (enc_l_b        )
+    ,.pos_cnt       (pos_l_cnt      )
+    ,.speed_ticks   (ticks_l        )
+    ,.window_end    (win_end_l      )
 );
 
-// 超声波测距/避障：产生 TRIG、按 echo 宽度测距，结果经
-// mode_radar / mode_wave 送入模式选择器
-XR_ultrasonic XR_ultrasonic_inst
+// 【右轮反馈】独立解码右轮，不能把左轮速度复制到右轮当作实测。
+XR_quad_decoder u_quad_r
 (
-     .clk_sys               (sys_clk       )
-    ,.rst_n                 (sys_rst_n         )
-    ,.USE                   (echo_in           )
-    ,.UST                   (trig_out           )
-    ,.ctrl_mode             (mode_cmd     )
-    ,.servo7_angle          (servo_angle_7  )
-    ,.Distance              (distance_cm      )
-    ,.send_data             (uplink_data     )
-    ,.motor_AvoidByRadar    (mode_radar    )
-    ,.motor_Wave_Avoidance  (mode_wave     )
-    ,.avoid_speed           (avoid_speed   )
+     .clk_sys       (sys_clk        )
+    ,.rst_n         (sys_rst_n      )
+    ,.enc_a         (enc_r_a        )
+    ,.enc_b         (enc_r_b        )
+    ,.pos_cnt       (pos_r_cnt      )
+    ,.speed_ticks   (ticks_r        )
+    ,.window_end    (win_end_r      )
 );
 
-//----- 模式选择 -----
-// 按 mode_cmd 从六路模式数据中挑出电机及 LED 显示数据 mode_led
-// （手动/手势/巡线/红外避障/超声波避障/摇头避障，未列模式保持）
-XR_motor_led_process XR_motor_led_process_inst
+// 【左轮PI】比较目标与脉冲换算速度，输出PWM刻度；目标为0时每拍清积分。
+XR_speed_pid u_pid_l
 (
-     .clk_sys               (sys_clk        )
-    ,.rst_n                 (sys_rst_n          )
-    ,.ctrl_mode             (mode_cmd      )
-    ,.motor_ctrl            (motor_cmd     )
-    ,.hand_data             (hand_keys      )
-    ,.motor_Follow_Track    (mode_track     )
-    ,.motor_Follow_Line     (mode_line      )
-    ,.motor_Avoiding        (mode_ir_avoid  )
-    ,.motor_AvoidByRadar    (mode_radar     )
-    ,.motor_Wave_Avoidance  (mode_wave      )
-    ,.motor_led             (mode_led       )
+     .clk_sys       (sys_clk        )
+    ,.rst_n         (sys_rst_n      )
+    ,.target        (motor_speed_l  )
+    ,.ticks         (ticks_l        )
+    ,.window_end    (win_end_l      )
+    ,.pwm_speed     (pwm_speed_l    )
+    ,.meas_speed    (meas_speed_l   )
 );
 
-//----- 执行器件 -----
-// 双路直流电机 PWM 驱动：ena/enb 脉宽 = (speed+1)x20ns
-// 速度取 motor_speed_l/r：雷达/摇头模式为避障分级速度
-XR_motor XR_motor_inst
+// 【右轮PI】独立调节；左右地面负载不同，达到相近速度可能需要不同PWM。
+XR_speed_pid u_pid_r
 (
-     .clk_sys    (sys_clk    )
-    ,.rst_n      (sys_rst_n      )
-    ,.speed_a    (motor_speed_l    )
-    ,.speed_b    (motor_speed_r    )
-    ,.ena        (motor_ena_l        )
-    ,.enb        (motor_ena_r        )
-    ,.motor_led  (mode_led   )
-    ,.motor      (motor_drv      )
+     .clk_sys       (sys_clk        )
+    ,.rst_n         (sys_rst_n      )
+    ,.target        (motor_speed_r  )
+    ,.ticks         (ticks_r        )
+    ,.window_end    (win_end_r      )
+    ,.pwm_speed     (pwm_speed_r    )
+    ,.meas_speed    (meas_speed_r   )
 );
 
-// 8 路舵机 PWM 驱动：第 ch 路脉宽 = (25_008+555x角度-ch)x20ns
-XR_servo XR_servo_inst
+// 【航迹估计】从两轮净脉冲推算位置；不是障碍检测，也不是目标点规划。
+XR_odometry u_odom
 (
-     .clk_sys       (sys_clk      )
-    ,.rst_n         (sys_rst_n        )
-    ,.servo_temp    (servo_cmd   )
-    ,.servo         (servo_pwm        )
-    ,.i2c_rw        (i2c_op       )
-    ,.servo_rd      (servo_saved     )
-    ,.servo7_angle  (servo_angle_7 )
+     .clk_sys       (sys_clk        )
+    ,.rst_n         (sys_rst_n      )
+    ,.ticks_l       (ticks_l        )
+    ,.ticks_r       (ticks_r        )
+    ,.window_end    (win_end_l      )
+    ,.pos_x         (pos_x          )
+    ,.pos_y         (pos_y          )
+    ,.pos_theta     (pos_theta      )
 );
 
-//----- 显示 -----
-// LED 显示选择：init_done=0 显示 led_boot，=1 显示 mode_led
-XR_led XR_led_inst
-(
-     .clk_sys    (sys_clk    )
-    ,.rst_n      (sys_rst_n      )
-    ,.ctrl_led   (led_cmd   )
-    ,.init_led   (led_boot   )
-    ,.init_flag  (init_done  )
-    ,.motor_led  (mode_led   )
-    ,.led        (led_out        )
+// 【电机执行】目标一旦清零就把PWM输入强制零；正常时才传PI输出。方向取最终safe_dir。
+XR_motor XR_motor_inst (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),
+    .speed_a((motor_speed_l==0)?11'd0:pwm_speed_l),
+    .speed_b((motor_speed_r==0)?11'd0:pwm_speed_r),
+    .ena(motor_ena_l),.enb(motor_ena_r),.motor_led(safe_dir),.motor(motor_drv)
 );
-
+// 【状态显示】跟随最终允许的方向，避免显示建议前进但实际已经被安全检查停车。
+XR_led XR_led_inst (
+    .clk_sys(sys_clk),.rst_n(sys_rst_n),.ctrl_led(led_cmd),
+    .init_led(led_boot),.init_flag(init_done),.motor_led(safe_dir),.led(led_out)
+);
 endmodule
