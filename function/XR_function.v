@@ -2,10 +2,10 @@
 //=============================================================
 // school: SUAT
 // writer: jc
-// Date: 2026-10-07 16:56
+// Date: 2026-10-07 19:32
 // Module Name: XR_function
-// Revision: 1.7.0
-// Revision change: 导出左右安全目标、测距状态及运动故障位，供完整状态报告使用。
+// Revision: 1.8.0
+// Revision change: 两轮无净脉冲保护；任一轮故障锁存后统一停车并报告原因。
 //=============================================================
 // 【模块职责与阅读顺序】
 // 这里把传感器、避障决策、模式选择、编码器测速、PI和电机连接起来。
@@ -37,6 +37,9 @@ module XR_function #(
     parameter integer P_RAMP_CLKS=500000, // 自动模式正常调速间隔10ms；紧急停车绕过限速
     parameter integer P_RAMP_UP=32, // 每次上调32内部刻度
     parameter integer P_RAMP_DOWN=64, // 每次下调64内部刻度
+    parameter integer P_FEEDBACK_STARTUP_CLKS=15000000, // 目标非零后起动宽限300ms
+    parameter integer P_FEEDBACK_TIMEOUT_CLKS=10000000, // 宽限后驱动持续且无净脉冲200ms
+    parameter [10:0] P_FEEDBACK_MIN_PWM=11'd128, // 只在驱动力达到此刻度时判无反馈
     parameter integer P_DIRECTION_HOLD_CLKS=2500000 // 起动/换向时的零输出等待；默认2500000拍=50ms，参数须>=1。
 )(
     input sys_clk, input sys_rst_n,
@@ -75,6 +78,9 @@ wire win_end_l,win_end_r;
 wire enc_ready_l,enc_ready_r;
 wire [31:0] enc_invalid_l,enc_invalid_r;
 wire enc_step_l,enc_step_r;
+// 反馈故障只有系统复位可解除；通信心跳、切模式、传感器恢复都不能绕过。
+wire feedback_fault_l,feedback_fault_r;
+wire feedback_fault=feedback_fault_l || feedback_fault_r;
 wire [23:0] radar_data;
 // 新结果脉冲不能单独证明测量成功；sensor_valid同时考虑测量状态及数据年龄。
 wire [2:0] sample_update;
@@ -125,16 +131,16 @@ wire clearance=enc_ready_l && enc_ready_r && (&sensor_valid) && distance_left>=1
                 ((mode_led==4'b0110)?(distance_left>=250 && distance_cm>=80):
                  ((mode_led==4'b1001)?(distance_right>=250 && distance_cm>=80):1'b1)));
 // 不认识的模式、非法方向或距离条件不满足，统统把建议方向变成停止请求。
-wire [3:0] requested_dir=(known_mode && allowed_code && clearance)?mode_led:4'b0;
+wire [3:0] requested_dir=(known_mode && allowed_code && clearance && !feedback_fault)?mode_led:4'b0;
 
 // 【只读状态】故障位是当前条件，不是凭空推断出的硬件损坏。
 // bit0~2前/左/右无效(含过期)，3/4编码器未初始化，5避障受阻，6避障故障，
 // bit11有合法运动请求但距离安全门槛不满足；bit12起动/换向等待。
-// bit7~10留给顶层通信诊断；零反馈不等于编码器断线，本版不报告这种未实现的故障。
+// bit7~10留给顶层通信诊断；bit13/14为左/右驱动期间无净脉冲故障(锁存)，不区分断线或堵转。
 assign target_speed_l=motor_speed_l;
 assign target_speed_r=motor_speed_r;
 assign sensor_status_report=sensor_status;
-assign fault_flags={3'b0,(requested_dir!=0 && safe_dir==0),
+assign fault_flags={1'b0,feedback_fault_r,feedback_fault_l,(requested_dir!=0 && safe_dir==0),
  (known_mode && allowed_code && enc_ready_l && enc_ready_r && (&sensor_valid) && !clearance),
  4'b0,avoid_fault,avoid_blocked,!enc_ready_r,!enc_ready_l,~sensor_valid};
 
@@ -221,6 +227,20 @@ XR_quad_decoder u_quad_r
     ,.invalid_count (enc_invalid_r  )
     ,.step_valid    (enc_step_r     )
 );
+
+// 【反馈看门狗】看实际送PI的目标与PI驱动力，而非上位机希望的速度。
+// 因探头无效、停止或换向等待而没有驱动时，不计作堵转。
+// 左右独立判因，但feedback_fault共同撤销requested_dir，使两轮同时停车并清PI。
+XR_motor_feedback_guard #(
+ .P_STARTUP_CLKS(P_FEEDBACK_STARTUP_CLKS),.P_NO_PROGRESS_CLKS(P_FEEDBACK_TIMEOUT_CLKS),
+ .P_MIN_PWM(P_FEEDBACK_MIN_PWM)
+) u_feedback_l(.clk_sys(sys_clk),.rst_n(sys_rst_n),.target(motor_speed_l),
+ .pwm_speed(pwm_speed_l),.window_end(win_end_l),.ticks(ticks_l),.fault(feedback_fault_l));
+XR_motor_feedback_guard #(
+ .P_STARTUP_CLKS(P_FEEDBACK_STARTUP_CLKS),.P_NO_PROGRESS_CLKS(P_FEEDBACK_TIMEOUT_CLKS),
+ .P_MIN_PWM(P_FEEDBACK_MIN_PWM)
+) u_feedback_r(.clk_sys(sys_clk),.rst_n(sys_rst_n),.target(motor_speed_r),
+ .pwm_speed(pwm_speed_r),.window_end(win_end_r),.ticks(ticks_r),.fault(feedback_fault_r));
 
 // 【左轮PI】比较目标与脉冲换算速度，输出PWM刻度；目标为0时每拍清积分。
 XR_speed_pid u_pid_l
